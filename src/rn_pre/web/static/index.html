@@ -1,0 +1,126 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>反应地图</title>
+  <link rel="icon" href="data:,">
+  <link rel="stylesheet" href="styles.css">
+  <script defer src="renderer.js"></script>
+  <script defer src="workbench.js"></script>
+</head>
+<body>
+  <header class="topbar">
+    <h1>反应地图</h1>
+    <div class="mechanism" id="mechanism">正在载入机理</div>
+    <div class="header-tools">
+      <button type="button" id="open-scene">打开场景</button>
+      <button type="button" id="save-scene">保存场景</button>
+      <button type="button" id="export-html">导出 HTML</button>
+      <input type="file" id="scene-file" accept=".json,application/json" hidden>
+    </div>
+  </header>
+  <main class="workspace" id="workspace" aria-busy="true">
+    <aside class="settings" aria-labelledby="settings-heading">
+      <h2 id="settings-heading">分析设置</h2>
+      <div class="fields">
+        <label>工况<select id="case"></select></label>
+        <div id="compare-fields" class="fields" hidden>
+          <label>对照工况<select id="comparison-case"></select></label>
+          <label>对照采样帧<input id="comparison-frame" type="number" min="1" step="1"></label>
+        </div>
+        <label>起点<select id="start-species"></select></label>
+        <label>终点<select id="end-species"></select></label>
+        <label>关注物种<select id="focus-species"></select></label>
+        <div class="field-pair">
+          <label>物种上限<input id="max-species" type="number" min="1" value="12" required></label>
+          <label>连线上限<input id="max-edges" type="number" min="0" value="24" required></label>
+        </div>
+        <div class="field-pair threshold-fields">
+          <label>阈值<select id="threshold-mode"><option value="relative">相对</option><option value="absolute">绝对</option></select></label>
+          <label><span id="threshold-label">占比（%）</span><input id="threshold" type="number" min="0" value="0" step="any" required></label>
+        </div>
+        <label>贡献口径<select id="accounting"><option value="net">净贡献</option><option value="gross">总正逆贡献</option></select></label>
+        <label>候选物种<select id="candidate-mode"><option value="fixed">区间固定</option><option value="dynamic">逐帧筛选</option></select></label>
+      </div>
+      <details class="display-options">
+        <summary>区间与显示</summary>
+        <div class="fields">
+          <div class="field-pair">
+            <label>起始帧<input id="interval-start" type="number" min="1" step="1"></label>
+            <label>结束帧<input id="interval-end" type="number" min="1" step="1"></label>
+          </div>
+          <label>流带尺度<select id="scale"><option value="linear">线性</option><option value="log">对数</option></select></label>
+          <label>尺度上限<input id="scale-maximum" type="number" min="0" step="any" placeholder="自动 · 当帧最大贡献"></label>
+          <label>主题<select id="theme"><option value="dark">深色路演</option><option value="light">浅色演示</option></select></label>
+          <button type="button" id="reset-layout">恢复自动布局</button>
+        </div>
+      </details>
+      <label class="switch-row"><input id="percentages" type="checkbox" checked><span>显示分支百分比</span></label>
+      <div class="source" id="source"></div>
+    </aside>
+    <section class="stage" aria-labelledby="stage-heading">
+      <nav class="view-tabs" aria-label="导演镜头">
+        <button type="button" data-view="relay" aria-pressed="true">全程接力</button>
+        <button type="button" data-view="competition" aria-pressed="false">路口竞争</button>
+        <button type="button" data-view="trace" aria-pressed="false">目标追溯</button>
+        <button type="button" data-view="comparison" aria-pressed="false">工况对照</button>
+      </nav>
+      <div class="stage-heading">
+        <div><h2 id="stage-heading">反应网络</h2><span id="rate-unit">kmol/(m³·s)</span></div>
+        <div class="legend" aria-label="图例"><span class="produce">生成</span><span class="consume">消耗</span></div>
+      </div>
+      <div class="canvas">
+        <svg id="reaction-graph" xmlns="http://www.w3.org/2000/svg" viewBox="0 0 980 650" role="group" aria-label="逐反应贡献网络"></svg>
+      </div>
+      <div class="stage-caption">
+        <span id="graph-caption">流带宽度表示物种与反应间的贡献大小。</span>
+        <span id="counts"></span>
+      </div>
+      <p id="selected-reaction" class="selected-reaction" aria-live="polite" hidden></p>
+      <div id="diagnostics" class="diagnostics" aria-live="polite" hidden></div>
+    </section>
+    <aside class="evidence" aria-labelledby="evidence-heading">
+      <h2 id="evidence-heading">反应证据</h2>
+      <div id="inspector">
+        <div class="empty">正在载入反应证据。</div>
+      </div>
+    </aside>
+    <section class="timeline" aria-label="物理坐标与故事卡">
+      <div class="transport">
+        <div class="transport-top">
+          <h2 id="axis-name">时间轴</h2>
+          <button id="play" type="button" aria-label="播放" aria-pressed="false">
+            <svg viewBox="0 0 20 20" width="14" height="14" aria-hidden="true"><path d="M6 3l10 7-10 7Z" fill="currentColor"/></svg>
+          </button>
+          <output id="coordinate" for="frame"></output>
+        </div>
+        <div class="frame-count" id="frame-count"></div>
+      </div>
+      <div class="time-track">
+        <svg id="trace" viewBox="0 0 800 45" preserveAspectRatio="none" aria-hidden="true"></svg>
+        <label class="sr-only" for="frame">采样帧</label>
+        <input id="frame" type="range" min="0" max="0" step="1" value="0">
+        <div class="axis-ticks"><span id="axis-first"></span><span id="trace-label"></span><span id="axis-last"></span></div>
+      </div>
+      <div class="timeline-tools">
+        <div class="timeline-buttons">
+          <button id="add-bookmark" type="button">标记当前帧</button>
+          <button id="open-stories" type="button">故事卡</button>
+        </div>
+        <div class="bookmark-list" id="bookmarks" aria-label="坐标书签"></div>
+      </div>
+    </section>
+  </main>
+  <dialog id="stories-dialog">
+    <div class="dialog-heading"><h2>故事卡</h2><button id="close-stories" type="button">关闭</button></div>
+    <ol class="story-list" id="stories"></ol>
+    <form id="new-story" class="fields">
+      <label>标题<input id="story-title" maxlength="100" required></label>
+      <label>讲解文字<textarea id="story-notes" rows="3" maxlength="2000"></textarea></label>
+      <button type="submit">添加当前镜头</button>
+    </form>
+  </dialog>
+  <div id="status" class="status" role="status" hidden></div>
+</body>
+</html>
