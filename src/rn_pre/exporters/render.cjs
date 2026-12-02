@@ -46,7 +46,8 @@ function serializeSvg({ width, height, title }) {
   const backdrop = document.createElementNS(namespace, "rect");
   const color = getComputedStyle(source).backgroundColor;
   const lightTheme = document.documentElement.dataset.theme === "light";
-  const fallback = lightTheme ? "#f8fafc" : "#0d1a28";
+  const elementGraph = source.querySelector("[data-edge-basis]");
+  const fallback = lightTheme ? "#f8fafc" : elementGraph ? "#0b1623" : "#0d1a28";
   backdrop.setAttribute("width", "100%");
   backdrop.setAttribute("height", "100%");
   backdrop.setAttribute("fill", !color || color === "rgba(0, 0, 0, 0)" ? fallback : color);
@@ -90,22 +91,32 @@ async function render(playwright, settings) {
     const workbench = await context.newPage();
     const failures = [];
     const external = [];
+    const documents = new Set(settings.chapters.map(chapter => pathToFileURL(chapter.offline ?? settings.offline).href));
     workbench.on("pageerror", error => failures.push(error.message));
     workbench.on("request", request => {
-      if (/^https?:/i.test(request.url())) external.push(request.url());
+      const url = request.url();
+      if (/^(?:https?|file):/i.test(url) && !documents.has(url)) external.push(url);
     });
-    await workbench.goto(pathToFileURL(settings.offline).href, { waitUntil: "load", timeout: 15000 });
-    await workbench.waitForFunction("Boolean(window.RN_PRE_WORKBENCH)", undefined, { timeout: 15000 });
-    await workbench.evaluate(() => window.RN_PRE_WORKBENCH.whenReady());
     const canvas = settings.format === "svg" ? null : await context.newPage();
+    let loaded;
     for (const chapter of settings.chapters) {
+      const offline = chapter.offline ?? settings.offline;
+      if (offline !== loaded) {
+        await workbench.goto(pathToFileURL(offline).href, { waitUntil: "load", timeout: 15000 });
+        await workbench.waitForFunction("Boolean(window.RN_PRE_WORKBENCH)", undefined, { timeout: 15000 });
+        await workbench.evaluate(() => window.RN_PRE_WORKBENCH.whenReady());
+        loaded = offline;
+      }
       if (chapter.story_id !== null) {
         await workbench.evaluate(id => window.RN_PRE_WORKBENCH.setStory(id), chapter.story_id);
       }
+      let currentFrame = null;
       for (const frame of chapter.frames) {
-        if (frame.index !== null) {
+        if (frame.index !== null && frame.index !== currentFrame) {
           await workbench.evaluate(index => window.RN_PRE_WORKBENCH.setFrame(index), frame.index);
+          currentFrame = frame.index;
         }
+        await workbench.evaluate(p => window.RN_PRE_WORKBENCH.setPhase(p), frame.phase ?? 0);
         const svg = await workbench.evaluate(serializeSvg, { width: settings.width, height: settings.height, title: chapter.title });
         if (!svg.startsWith(`<svg xmlns="${SVG_NS}"`)) throw new Error("Invalid serialized SVG");
         if (canvas) {

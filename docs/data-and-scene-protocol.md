@@ -16,6 +16,8 @@
 
 每个工况提供自己的一条严格单调坐标轴。时间使用 s，距离使用 m，无量纲帧使用 `1`，参数扫描保留其标识与单位。参数可递增或递减，方向改变须另存为工况。单帧工况有效。气相求解器可把体积、初始状态、温度模式、边界与输运设置保存在工况元数据中。空间坐标用于沿位置观察。
 
+可用 `case.conditions` 保存实际工况的结构化参数。例如 `{"temperature":{"value":1500.0,"unit":"K"},"h2_mole_fraction":{"value":0.3,"unit":"1","basis":"fuel_mole"}}`。每项的 `value` 可为有限数值或文本，`unit` 缺省为 `"1"`，`basis` 可注明摩尔、能量等计量基准。无参数的工况省略 `conditions` 键，旧版 1.0.0 数据集因此保持原 SHA-256。多工况参数扫描通过选择独立工况构成，扫描点保留实际工况参数。
+
 | 数组 | 维度 | 单位 |
 | --- | --- | --- |
 | `state.temperature` | 帧 | K |
@@ -45,3 +47,8 @@
 - `interval` 和 `bookmarks` 使用相应工况的坐标值。书签可指定自己的 `case_id`。故事卡保留顺序，每张卡记录工况、区间、视图、百分比开关和讲解文字。
 - `show_percentages` 控制分支标签显隐，分母来自筛选前的当前分析口径。
 - `accounting` 设置净贡献或总正逆贡献，`candidate_mode` 设置固定区间候选或逐帧筛选。`frame_index` 和 `comparison_frame_index` 可保存两个工况各自播放位置。
+- `analysis_mode` 可取 `representative`（默认）、`condition_sweep` 或 `time_series`。`sweep_case_ids` 按顺序引用扫描工况。
+- `representative_rule` 保存取值规则。默认 `kind` 为 `steady`，也支持 `ignition_max_dtdt`、`ignition_oh_peak`、`explicit_frame`、`time_integral` 和 `distance_integral`。可同时保存从零开始的 `frame_index`、物理 `interval` 和 `unit`。场景设置保留申请的取值规则，稳态确认和代表态量纲由分析环节核验。
+- `selected_element` 引用机理物种组成中的元素，`allocation_method` 可取 `strict`（默认）、`group_match` 或 `proportional`，`show_estimated_edges` 默认开启。分配口径与图层可见性分别保存。
+- `selection.source_species` 是按顺序保存的一个或多个物种 ID。读取只含 `start_species` 的旧场景时，以该物种作为唯一来源。只提供 `source_species` 时，首项自动补入 `start_species`。
+- 故事卡的可选 `snapshot` 保存录制时的完整场景设置，包括所选元素、分析模式、代表态、来源物种、布局与主题。快照的 `stories` 可省略或为空。旧故事卡可继续使用既有的工况、区间、视图和讲解字段。

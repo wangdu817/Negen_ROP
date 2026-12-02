@@ -1,9 +1,9 @@
 """Versioned presentation settings referencing an immutable dataset."""
 
-from dataclasses import dataclass, field
+from dataclasses import InitVar, astuple, dataclass, field
 from numbers import Integral
 from types import MappingProxyType
-from typing import Literal, Mapping, Sequence
+from typing import Literal, Mapping, Sequence, get_args
 
 from ._common import (
     SCHEMA_VERSION, check_version, nonempty, number, positive_integer, read_json,
@@ -13,6 +13,12 @@ from .dataset import Dataset
 
 View = Literal["relay", "competition", "trace", "comparison"]
 Theme = Literal["dark", "light"]
+AnalysisMode = Literal["representative", "condition_sweep", "time_series"]
+RepresentativeKind = Literal[
+    "steady", "ignition_max_dtdt", "ignition_oh_peak", "explicit_frame",
+    "time_integral", "distance_integral",
+]
+AllocationMethod = Literal["strict", "group_match", "proportional"]
 _VIEWS = {"relay", "competition", "trace", "comparison"}
 
 
@@ -44,6 +50,24 @@ class Interval:
 
 
 @dataclass(frozen=True)
+class RepresentativeRule:
+    kind: RepresentativeKind = "steady"
+    frame_index: int | None = None
+    interval: Interval | None = None
+    unit: str | None = None
+
+    def __post_init__(self):
+        if self.kind not in get_args(RepresentativeKind):
+            raise ValueError(f"Unsupported representative rule {self.kind!r}")
+        _frame_index(self.frame_index, "representative_rule.frame_index")
+        if self.frame_index is not None:
+            object.__setattr__(self, "frame_index", int(self.frame_index))
+        if self.interval is not None and not isinstance(self.interval, Interval):
+            raise ValueError("representative_rule.interval must be an Interval")
+        _optional_string(self.unit, "representative_rule.unit")
+
+
+@dataclass(frozen=True)
 class NodePosition:
     x: float
     y: float
@@ -56,7 +80,7 @@ class NodePosition:
             raise ValueError("position.locked must be Boolean")
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, eq=False)
 class Selection:
     start_species: str | None = None
     end_species: str | None = None
@@ -65,10 +89,19 @@ class Selection:
     max_edges: int = 40
     threshold: float = 0
     threshold_mode: Literal["relative", "absolute"] = "relative"
+    # The legacy workbench passes asdict(selection) directly to analyze_frame.
+    # Retain its keyword set while exposing source_species in the scene protocol.
+    source_species: InitVar[tuple[str, ...]] = ()
 
-    def __post_init__(self):
+    def __post_init__(self, source_species):
         for name in ("start_species", "end_species", "focus_species"):
             _optional_string(getattr(self, name), f"selection.{name}")
+        sources = _string_tuple(source_species, "selection.source_species")
+        if not sources and self.start_species is not None:
+            sources = (self.start_species,)
+        if sources and self.start_species is None:
+            object.__setattr__(self, "start_species", sources[0])
+        object.__setattr__(self, "source_species", sources)
         object.__setattr__(self, "max_species", positive_integer(self.max_species, "selection.max_species"))
         _frame_index(self.max_edges, "selection.max_edges", optional=False)
         object.__setattr__(self, "max_edges", int(self.max_edges))
@@ -78,6 +111,17 @@ class Selection:
         if threshold < 0 or (self.threshold_mode == "relative" and threshold > 1):
             raise ValueError("Threshold must be nonnegative and relative thresholds must be at most 1")
         object.__setattr__(self, "threshold", threshold)
+
+    def __eq__(self, other):
+        if type(other) is not type(self):
+            return NotImplemented
+        return astuple(self) == astuple(other) and self.source_species == other.source_species
+
+    def __hash__(self):
+        return hash((astuple(self), self.source_species))
+
+    def _extra_json_fields(self):
+        return {"source_species": self.source_species}
 
 
 @dataclass(frozen=True)
@@ -119,6 +163,7 @@ class StoryCard:
     show_percentages: bool = True
     notes: str = ""
     comparison_case_id: str | None = None
+    snapshot: "Scene | None" = field(default=None, metadata={"omit_empty": True})
 
     def __post_init__(self):
         nonempty(self.id, "story.id")
@@ -127,6 +172,11 @@ class StoryCard:
         _validate_view(self.view, self.show_percentages, self.comparison_case_id)
         if not isinstance(self.notes, str):
             raise ValueError("story.notes must be text")
+        if self.snapshot is not None:
+            if not isinstance(self.snapshot, Scene):
+                raise ValueError("story.snapshot must be a Scene")
+            if self.snapshot.stories:
+                raise ValueError("story.snapshot must not contain stories")
 
 
 @dataclass(frozen=True)
@@ -150,6 +200,12 @@ class Scene:
     candidate_mode: Literal["fixed", "dynamic"] = "fixed"
     frame_index: int | None = None
     comparison_frame_index: int | None = None
+    analysis_mode: AnalysisMode = "representative"
+    representative_rule: RepresentativeRule = field(default_factory=RepresentativeRule)
+    selected_element: str | None = None
+    allocation_method: AllocationMethod = "strict"
+    show_estimated_edges: bool = True
+    sweep_case_ids: tuple[str, ...] = ()
 
     def __post_init__(self):
         check_version(self.schema_version)
@@ -163,6 +219,16 @@ class Scene:
             raise ValueError(f"Unsupported accounting {self.accounting!r}")
         if self.candidate_mode not in {"fixed", "dynamic"}:
             raise ValueError(f"Unsupported candidate_mode {self.candidate_mode!r}")
+        if self.analysis_mode not in get_args(AnalysisMode):
+            raise ValueError(f"Unsupported analysis_mode {self.analysis_mode!r}")
+        if not isinstance(self.representative_rule, RepresentativeRule):
+            raise ValueError("scene.representative_rule must be a RepresentativeRule")
+        _optional_string(self.selected_element, "scene.selected_element")
+        if self.allocation_method not in get_args(AllocationMethod):
+            raise ValueError(f"Unsupported allocation_method {self.allocation_method!r}")
+        if not isinstance(self.show_estimated_edges, bool):
+            raise ValueError("scene.show_estimated_edges must be Boolean")
+        object.__setattr__(self, "sweep_case_ids", _string_tuple(self.sweep_case_ids, "scene.sweep_case_ids"))
         for name in ("frame_index", "comparison_frame_index"):
             index = getattr(self, name)
             _frame_index(index, f"scene.{name}")
@@ -196,6 +262,11 @@ class Scene:
         }
         payload["scale"] = Scale(**payload.get("scale", {}))
         payload["selection"] = Selection(**payload.get("selection", {}))
+        if "representative_rule" in payload:
+            rule = dict(payload["representative_rule"])
+            if rule.get("interval") is not None:
+                rule["interval"] = Interval(**rule["interval"])
+            payload["representative_rule"] = RepresentativeRule(**rule)
         if payload.get("interval") is not None:
             payload["interval"] = Interval(**payload["interval"])
         payload["bookmarks"] = [Bookmark(**item) for item in payload.get("bookmarks", ())]
@@ -204,6 +275,11 @@ class Scene:
             story = dict(item)
             if story.get("interval") is not None:
                 story["interval"] = Interval(**story["interval"])
+            if story.get("snapshot") is not None:
+                snapshot = story["snapshot"]
+                if snapshot.get("stories"):
+                    raise ValueError("story.snapshot must not contain stories")
+                story["snapshot"] = cls.from_dict(snapshot)
             stories.append(StoryCard(**story))
         payload["stories"] = stories
         return cls(**payload)
@@ -216,11 +292,23 @@ def _frame_index(value, field_name, *, optional=True):
         raise ValueError(f"{field_name} must be a nonnegative integer")
 
 
+def _string_tuple(values, field_name):
+    if not isinstance(values, (tuple, list)):
+        raise ValueError(f"{field_name} must be an array of strings")
+    for value in values:
+        nonempty(value, field_name)
+    return tuple(values)
+
+
 def validate_scene(scene: Scene, dataset: Dataset):
     if scene.dataset_fingerprint != dataset.fingerprint:
         raise ValueError("Scene references a different dataset fingerprint")
     cases = {case.id: case for case in dataset.cases}
     species = {item.id for item in dataset.mechanism.species}
+    if scene.selected_element is not None and not any(
+        scene.selected_element in item.composition for item in dataset.mechanism.species
+    ):
+        raise ValueError(f"Scene references unknown element {scene.selected_element!r}")
 
     def check_coordinates(case_id, values=()):
         if case_id not in cases:
@@ -245,7 +333,9 @@ def validate_scene(scene: Scene, dataset: Dataset):
         or scene.comparison_frame_index >= len(cases[scene.comparison_case_id].axis.values)
     ):
         raise ValueError("Scene comparison_frame_index falls outside the comparison case")
-    references = set(scene.layout) | set(scene.labels)
+    for case_id in scene.sweep_case_ids:
+        check_coordinates(case_id)
+    references = set(scene.layout) | set(scene.labels) | set(scene.selection.source_species)
     for name in ("start_species", "end_species", "focus_species"):
         species_id = getattr(scene.selection, name)
         if species_id is not None:
@@ -256,6 +346,8 @@ def validate_scene(scene: Scene, dataset: Dataset):
         check_coordinates(bookmark.case_id or scene.case_id, (bookmark.position,))
     for story in scene.stories:
         check_view(story.case_id, story.interval, story.comparison_case_id)
+        if story.snapshot is not None:
+            validate_scene(story.snapshot, dataset)
 
 
 def read_scene(path):

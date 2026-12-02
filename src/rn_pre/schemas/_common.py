@@ -65,7 +65,15 @@ def freeze_object(value, field_name):
 
 def json_default(value):
     if is_dataclass(value):
-        return {field.name: getattr(value, field.name) for field in fields(value)}
+        payload = {}
+        for item in fields(value):
+            data = getattr(value, item.name)
+            if not item.metadata.get("omit_empty") or data:
+                payload[item.name] = data
+        extra_fields = getattr(value, "_extra_json_fields", None)
+        if extra_fields is not None:
+            payload.update(extra_fields())
+        return payload
     if isinstance(value, Mapping):
         return dict(value)
     raise TypeError(f"Object of type {type(value).__name__} is not JSON serializable")

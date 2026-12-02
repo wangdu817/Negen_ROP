@@ -273,6 +273,20 @@ class Capabilities:
 
 
 @dataclass(frozen=True)
+class ConditionValue:
+    value: float | str
+    unit: str = "1"
+    basis: str | None = None
+
+    def __post_init__(self):
+        if not isinstance(self.value, str):
+            object.__setattr__(self, "value", number(self.value, "condition.value"))
+        nonempty(self.unit, "condition.unit")
+        if self.basis is not None:
+            nonempty(self.basis, "condition.basis")
+
+
+@dataclass(frozen=True)
 class Case:
     id: str
     label: str
@@ -282,12 +296,24 @@ class Case:
     metadata: Mapping = field(default_factory=dict)
     diagnostics: Sequence[Diagnostic] = ()
     capabilities: Capabilities | Mapping | None = None
+    conditions: Mapping[str, ConditionValue] = field(
+        default_factory=dict, metadata={"omit_empty": True},
+    )
 
     def __post_init__(self):
         nonempty(self.id, "case.id")
         nonempty(self.label, "case.label")
         object.__setattr__(self, "metadata", freeze_object(self.metadata, "case.metadata"))
         object.__setattr__(self, "diagnostics", tuple(self.diagnostics))
+        if not isinstance(self.conditions, Mapping):
+            raise ValueError("case.conditions must be an object")
+        conditions = {}
+        for name, condition in self.conditions.items():
+            nonempty(name, "case.conditions key")
+            if not isinstance(condition, ConditionValue):
+                raise ValueError(f"Case condition {name!r} must be a ConditionValue")
+            conditions[name] = condition
+        object.__setattr__(self, "conditions", MappingProxyType(conditions))
         declared = self.capabilities
         if isinstance(declared, Mapping):
             declared = Capabilities(**declared)
@@ -369,6 +395,10 @@ class Dataset:
             case["state"] = StateData(**case.get("state", {}))
             case["rates"] = RateData(**case.get("rates", {}))
             case["diagnostics"] = [Diagnostic(**value) for value in case.get("diagnostics", ())]
+            if "conditions" in case:
+                case["conditions"] = {
+                    name: ConditionValue(**condition) for name, condition in case["conditions"].items()
+                }
             cases.append(Case(**case))
         payload["cases"] = cases
         payload["diagnostics"] = [Diagnostic(**item) for item in payload.get("diagnostics", ())]

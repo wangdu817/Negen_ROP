@@ -16,7 +16,15 @@
     <div class="header-tools">
       <button type="button" id="open-scene">打开场景</button>
       <button type="button" id="save-scene">保存场景</button>
-      <button type="button" id="export-html">导出 HTML</button>
+      <details id="export-menu" class="export-menu">
+        <summary>导出</summary>
+        <div class="export-options">
+          <button type="button" id="export-html" data-export="html">导出 HTML</button>
+          <button type="button" id="export-gif" data-export="gif">导出 GIF</button>
+          <button type="button" id="export-png" data-export="png">导出 PNG</button>
+          <button type="button" id="export-svg" data-export="svg">导出 SVG</button>
+        </div>
+      </details>
       <input type="file" id="scene-file" accept=".json,application/json" hidden>
     </div>
   </header>
@@ -24,14 +32,33 @@
     <aside class="settings" aria-labelledby="settings-heading">
       <h2 id="settings-heading">分析设置</h2>
       <div class="fields">
+        <label>数据源<select id="dataset-source">
+          <option value="current" hidden>当前数据集</option>
+          <option value="gri30_steady">GRI30 · 单稳态</option>
+          <option value="gri30_temp_sweep">GRI30 · 温度扫描</option>
+          <option value="gri30_h2_sweep">GRI30 · 掺氢扫描</option>
+          <option value="import-json">导入本地 JSON</option>
+          <option value="import-chemkin">导入 CHEMKIN</option>
+        </select><input type="file" id="dataset-file" accept=".json,application/json" hidden></label>
+        <label>分析模式<select id="analysis-mode">
+          <option value="representative">单工况代表态</option>
+          <option value="condition_sweep">工况扫描</option>
+          <option value="time_series">时间序列</option>
+        </select></label>
         <label>工况<select id="case"></select></label>
-        <div id="compare-fields" class="fields" hidden>
-          <label>对照工况<select id="comparison-case"></select></label>
-          <label>对照采样帧<input id="comparison-frame" type="number" min="1" step="1"></label>
-        </div>
+        <label>追踪元素<select id="selected-element"></select></label>
+        <label>关注物种<select id="focus-species"></select></label>
+      </div>
+      <label class="switch-row"><input id="strict-only" type="checkbox"><span>只看严格分配</span></label>
+      <div class="coverage" id="coverage" hidden>
+        <div>分配覆盖率<output id="allocation-coverage"></output></div>
+        <div>未分配占比<output id="unallocated-share"></output></div>
+      </div>
+      <details class="display-options" id="network-options">
+        <summary>路径与筛选</summary>
+        <div class="fields">
         <label>起点<select id="start-species"></select></label>
         <label>终点<select id="end-species"></select></label>
-        <label>关注物种<select id="focus-species"></select></label>
         <div class="field-pair">
           <label>物种上限<input id="max-species" type="number" min="1" value="12" required></label>
           <label>连线上限<input id="max-edges" type="number" min="0" value="24" required></label>
@@ -42,7 +69,8 @@
         </div>
         <label>贡献口径<select id="accounting"><option value="net">净贡献</option><option value="gross">总正逆贡献</option></select></label>
         <label>候选物种<select id="candidate-mode"><option value="fixed">区间固定</option><option value="dynamic">逐帧筛选</option></select></label>
-      </div>
+        </div>
+      </details>
       <details class="display-options">
         <summary>区间与显示</summary>
         <div class="fields">
@@ -61,7 +89,7 @@
     </aside>
     <section class="stage" aria-labelledby="stage-heading">
       <nav class="view-tabs" aria-label="导演镜头">
-        <button type="button" data-view="relay" aria-pressed="true">全程接力</button>
+        <button type="button" data-view="relay" aria-pressed="true">物种转化</button>
         <button type="button" data-view="competition" aria-pressed="false">路口竞争</button>
         <button type="button" data-view="trace" aria-pressed="false">目标追溯</button>
         <button type="button" data-view="comparison" aria-pressed="false">工况对照</button>
@@ -70,9 +98,14 @@
         <div><h2 id="stage-heading">反应网络</h2><span id="rate-unit">kmol/(m³·s)</span></div>
         <div class="legend" aria-label="图例"><span class="produce">生成</span><span class="consume">消耗</span></div>
       </div>
+      <div id="compare-fields" class="comparison-controls" hidden>
+        <label>对照工况<select id="comparison-case"></select></label>
+        <label id="comparison-frame-field">对照采样帧<input id="comparison-frame" type="number" min="1" step="1"></label>
+      </div>
       <div class="canvas">
         <svg id="reaction-graph" xmlns="http://www.w3.org/2000/svg" viewBox="0 0 980 650" role="group" aria-label="逐反应贡献网络"></svg>
       </div>
+      <div id="comparison-result" class="comparison-result" hidden></div>
       <div class="stage-caption">
         <span id="graph-caption">流带宽度表示物种与反应间的贡献大小。</span>
         <span id="counts"></span>
@@ -81,9 +114,26 @@
       <div id="diagnostics" class="diagnostics" aria-live="polite" hidden></div>
     </section>
     <aside class="evidence" aria-labelledby="evidence-heading">
-      <h2 id="evidence-heading">反应证据</h2>
-      <div id="inspector">
-        <div class="empty">正在载入反应证据。</div>
+      <div class="evidence-head">
+        <h2 id="evidence-heading">反应证据</h2>
+        <button type="button" id="evidence-toggle" aria-expanded="false" aria-controls="evidence-content" aria-label="展开反应证据">
+          <svg viewBox="0 0 16 16" width="13" height="13" aria-hidden="true"><path d="M10.5 3.5 6 8l4.5 4.5" fill="none" stroke="currentColor" stroke-width="1.4"/></svg>
+        </button>
+      </div>
+      <div id="collapsed-coverage" class="collapsed-coverage" hidden>分配覆盖率<output id="collapsed-coverage-value"></output></div>
+      <div id="evidence-content" hidden>
+        <div id="evidence-tools" class="evidence-tools" hidden>
+          <button type="button" id="toggle-rop" aria-pressed="false">查看自由基/物种 ROP 详情</button>
+          <label id="rop-focus-field" hidden>ROP 关注物种<select id="rop-focus"></select></label>
+          <details id="evidence-unallocated">
+            <summary>未分配反应 Top-5</summary>
+            <p id="unallocated-context"></p>
+            <ol id="unallocated-reactions" class="reaction-list"></ol>
+          </details>
+        </div>
+        <div id="inspector">
+          <div class="empty">点击流带或物种查看反应证据。</div>
+        </div>
       </div>
     </aside>
     <section class="timeline" aria-label="物理坐标与故事卡">
@@ -98,10 +148,14 @@
         <div class="frame-count" id="frame-count"></div>
       </div>
       <div class="time-track">
-        <svg id="trace" viewBox="0 0 800 45" preserveAspectRatio="none" aria-hidden="true"></svg>
-        <label class="sr-only" for="frame">采样帧</label>
-        <input id="frame" type="range" min="0" max="0" step="1" value="0">
-        <div class="axis-ticks"><span id="axis-first"></span><span id="trace-label"></span><span id="axis-last"></span></div>
+        <div id="raw-track">
+          <svg id="trace" viewBox="0 0 800 45" preserveAspectRatio="none" aria-hidden="true"></svg>
+          <label class="sr-only" for="frame">采样帧</label>
+          <input id="frame" type="range" min="0" max="0" step="1" value="0">
+          <div class="axis-ticks"><span id="axis-first"></span><span id="trace-label"></span><span id="axis-last"></span></div>
+        </div>
+        <div id="scan-points" class="scan-points" aria-label="扫描工况" hidden></div>
+        <div id="representative-note" class="representative-note" hidden></div>
       </div>
       <div class="timeline-tools">
         <div class="timeline-buttons">
@@ -112,6 +166,14 @@
       </div>
     </section>
   </main>
+  <dialog id="import-chemkin-dialog">
+    <div class="dialog-heading"><h2>导入 CHEMKIN</h2><button id="close-chemkin" type="button">关闭</button></div>
+    <form id="import-chemkin" class="fields">
+      <label>后处理工作簿<input type="file" id="chemkin-workbook" accept=".xlsx,.xlsm" required></label>
+      <label>气相机理报告<input type="file" id="chemkin-gas-out" accept=".out" required></label>
+      <button type="submit">导入数据</button>
+    </form>
+  </dialog>
   <dialog id="stories-dialog">
     <div class="dialog-heading"><h2>故事卡</h2><button id="close-stories" type="button">关闭</button></div>
     <ol class="story-list" id="stories"></ol>

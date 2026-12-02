@@ -1,9 +1,10 @@
 """Fixed-volume isothermal Cantera PSR with explicitly checked source terms."""
 
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
 from hashlib import sha256
 from math import isfinite
 from pathlib import Path
+from typing import Mapping, Sequence
 
 import cantera as ct
 import numpy as np
@@ -12,6 +13,7 @@ from numpy.typing import NDArray
 from rn_pre.schemas import (
     Axis,
     Case,
+    ConditionValue,
     Dataset,
     Mechanism,
     RateData,
@@ -232,6 +234,7 @@ def solve_psr(config: PSRConfig | None = None) -> Dataset:
     temperature = _check_close(
         [frame.temperature for frame in (*startup, steady)], config.temperature_k, 1e-8, 1e-10, "Temperature",
     )
+
     pressure = _check_close(steady.pressure, config.pressure_pa, 1e-4, 1e-8, "Steady pressure")
     mdot_in = inflow.mass_flow_rate
     mdot_out = outflow.mass_flow_rate
@@ -282,3 +285,98 @@ def solve_psr(config: PSRConfig | None = None) -> Dataset:
             "chemical_source_closure": _source_balance(mechanism, [*startup, steady]),
         },
     )
+
+
+def solve_psr_sweep(
+    configs: Sequence[tuple[str, str, PSRConfig, Mapping[str, ConditionValue]]],
+    *, include_startup_for: str | None = None,
+) -> Dataset:
+    """Solve independent steady cases, with an optional physical startup case."""
+    if not configs:
+        raise ValueError("PSR sweep requires at least one case")
+    ids = {case_id for case_id, _, _, _ in configs}
+    if len(ids) != len(configs):
+        raise ValueError("PSR sweep case IDs must be unique")
+    if include_startup_for is not None and include_startup_for not in ids:
+        raise ValueError("include_startup_for must identify a configured steady case")
+
+    known = set(configs[0][3])
+    for _, _, _, conditions in configs[1:]:
+        known.intersection_update(conditions)
+    varied = [key for key in known if len({conditions[key] for _, _, _, conditions in configs}) > 1]
+    axis_key = None
+    if len(varied) == 1:
+        key = varied[0]
+        units = {(conditions[key].unit, conditions[key].basis) for _, _, _, conditions in configs}
+        if len(units) == 1:
+            axis_key = key
+
+    mechanism = None
+    cases = []
+    startup = None
+    for case_id, label, config, conditions in configs:
+        solved = solve_psr(config)
+        if mechanism is None:
+            mechanism = solved.mechanism
+        elif solved.mechanism.fingerprint != mechanism.fingerprint:
+            raise ValueError("PSR sweep cases must share the same mechanism")
+        startup_case, steady = solved.cases
+        axis = steady.axis
+        if axis_key is not None:
+            condition = conditions[axis_key]
+            axis = Axis("parameter", condition.unit, [condition.value], label=axis_key)
+        metadata = dict(steady.metadata)
+        for key in ("configuration", "chemical_source_closure", "temperature_check"):
+            metadata[key] = solved.metadata[key]
+        cases.append(replace(steady, id=case_id, label=label, axis=axis, metadata=metadata, conditions=conditions))
+        if case_id == include_startup_for:
+            startup_id = f"{case_id}-startup"
+            if startup_id in ids:
+                raise ValueError(f"PSR startup case ID conflicts with {startup_id!r}")
+            startup = replace(startup_case, id=startup_id, label=f"{label} · 实际启动", conditions=conditions)
+    if startup is not None:
+        cases.append(startup)
+    metadata = {"preset_purpose": "教学演示，可编辑预设"}
+    if axis_key is not None:
+        metadata["sweep_parameter"] = axis_key
+    return Dataset(
+        Source("cantera_psr_sweep", "等温 PSR 多工况", metadata={"cantera_version": ct.__version__}),
+        mechanism, cases, metadata=metadata,
+    )
+
+
+def default_gri30_temperature_sweep() -> Dataset:
+    """Stoichiometric methane-air at 1300, 1500, and 1700 K."""
+    return solve_psr_sweep([
+        (
+            f"psr-steady-T{int(temperature)}", f"等温 PSR · {int(temperature)} K",
+            PSRConfig(temperature_k=temperature, inlet_composition="CH4:1.0,O2:2.0,N2:7.52"),
+            {
+                "temperature": ConditionValue(temperature, "K"),
+                "residence_time": ConditionValue(0.1, "s"),
+                "equivalence_ratio": ConditionValue(1.0, "1"),
+            },
+        )
+        for temperature in (1300.0, 1500.0, 1700.0)
+    ])
+
+
+def default_gri30_h2_blend_sweep() -> Dataset:
+    """Stoichiometric CH4/H2-air at 1500 K on a fuel molar basis."""
+    compositions = (
+        (0, "CH4:1.0,O2:2.0,N2:7.52"),
+        (30, "CH4:0.7,H2:0.3,O2:1.55,N2:5.828"),
+        (60, "CH4:0.4,H2:0.6,O2:1.1,N2:4.136"),
+    )
+    return solve_psr_sweep([
+        (
+            f"psr-steady-H2-{percent:02}", f"等温 PSR · 掺氢 {percent}%（燃料摩尔）",
+            PSRConfig(inlet_composition=inlet),
+            {
+                "h2_mole_fraction": ConditionValue(percent / 100, "1", basis="fuel_mole"),
+                "temperature": ConditionValue(1500.0, "K"),
+                "equivalence_ratio": ConditionValue(1.0, "1"),
+            },
+        )
+        for percent, inlet in compositions
+    ])
