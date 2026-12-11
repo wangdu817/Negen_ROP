@@ -22,8 +22,8 @@ def carbon_scene():
     )
 
 
-@pytest.mark.parametrize(("theme", "pulse"), [("dark", (167, 255, 235)), ("light", (4, 47, 46))])
-def test_steady_gif_preserves_48_moving_frames_and_theme_color(carbon_scene, tmp_path, theme, pulse):
+@pytest.mark.parametrize("theme", ["dark", "light"])
+def test_steady_gif_preserves_48_moving_frames_and_theme_color(carbon_scene, tmp_path, theme):
     image = pytest.importorskip("PIL.Image")
     data, scene = carbon_scene
     path = export_scene(data, replace(scene, theme=theme), tmp_path / "flow.gif", cycles=2)
@@ -39,10 +39,13 @@ def test_steady_gif_preserves_48_moving_frames_and_theme_color(carbon_scene, tmp
             animated.seek(index)
             elapsed += animated.info["duration"]
     assert elapsed == 4000
-    first_pulse = ((first - pulse) ** 2).sum(axis=-1) < 25**2
-    second_pulse = ((second - pulse) ** 2).sum(axis=-1) < 25**2
-    assert np.count_nonzero(first_pulse) > 200
-    assert np.count_nonzero((first_pulse | second_pulse) & np.any(first != second, axis=-1)) > 200
+    # Target-family colors replace the single pulse color in each theme. Inspect
+    # multiple phase-difference pixels on the right-hand half, away from the
+    # independent fuel-node pulse, and require retained color diversity.
+    difference = np.abs(first[:, 640:] - second[:, 640:]).max(axis=-1)
+    moving = first[:, 640:][difference > 20]
+    assert len(moving) > 200
+    assert len(np.unique(moving, axis=0)) >= 4
 
 
 def test_svg_phase_keeps_nodes_text_and_physical_coordinates(carbon_scene, tmp_path):
@@ -54,14 +57,17 @@ def test_svg_phase_keeps_nodes_text_and_physical_coordinates(carbon_scene, tmp_p
         ns = "{http://www.w3.org/2000/svg}"
         nodes = [node.get("transform") for node in root.iter(ns + "g") if "graph-node species" in node.get("class", "")]
         text = ["".join(item.itertext()) for item in root.iter(ns + "text")]
-        offsets = [pulse.get("stroke-dashoffset") for pulse in root.iter(ns + "path") if "data-flow-pulse" in pulse.attrib]
-        return nodes, text, offsets
+        pulses = [pulse for pulse in root.iter(ns + "path") if "data-flow-pulse" in pulse.attrib]
+        return nodes, text, [pulse.get("stroke-dashoffset") for pulse in pulses], [
+            int(pulse.get("data-flow-period")) for pulse in pulses
+        ]
 
     first = parts(0)
     next_phase = parts(0.25)
     assert first[0] and first[1] and first[:2] == next_phase[:2]
     assert first[2] and set(first[2]) == {"0"}
-    assert len(first[2]) == len(next_phase[2]) and set(next_phase[2]) == {"-9"}
+    assert first[3] == next_phase[3]
+    assert [float(value) for value in next_phase[2]] == [-period / 4 for period in first[3]]
 
 
 def test_persistent_html_loads_without_network(carbon_scene, tmp_path):

@@ -90,10 +90,11 @@ class Selection:
     threshold: float = 0
     threshold_mode: Literal["relative", "absolute"] = "relative"
     # The legacy workbench passes asdict(selection) directly to analyze_frame.
-    # Retain its keyword set while exposing source_species in the scene protocol.
+    # Retain its keyword set while exposing element-flow selections in the scene protocol.
     source_species: InitVar[tuple[str, ...]] = ()
+    pinned_species: InitVar[tuple[str, ...]] = ()
 
-    def __post_init__(self, source_species):
+    def __post_init__(self, source_species, pinned_species):
         for name in ("start_species", "end_species", "focus_species"):
             _optional_string(getattr(self, name), f"selection.{name}")
         sources = _string_tuple(source_species, "selection.source_species")
@@ -102,6 +103,7 @@ class Selection:
         if sources and self.start_species is None:
             object.__setattr__(self, "start_species", sources[0])
         object.__setattr__(self, "source_species", sources)
+        object.__setattr__(self, "pinned_species", _string_tuple(pinned_species, "selection.pinned_species"))
         object.__setattr__(self, "max_species", positive_integer(self.max_species, "selection.max_species"))
         _frame_index(self.max_edges, "selection.max_edges", optional=False)
         object.__setattr__(self, "max_edges", int(self.max_edges))
@@ -115,22 +117,22 @@ class Selection:
     def __eq__(self, other):
         if type(other) is not type(self):
             return NotImplemented
-        return astuple(self) == astuple(other) and self.source_species == other.source_species
+        return (astuple(self), self.source_species, self.pinned_species) == (astuple(other), other.source_species, other.pinned_species)
 
     def __hash__(self):
-        return hash((astuple(self), self.source_species))
+        return hash((astuple(self), self.source_species, self.pinned_species))
 
     def _extra_json_fields(self):
-        return {"source_species": self.source_species}
+        return {"source_species": self.source_species, "pinned_species": self.pinned_species}
 
 
 @dataclass(frozen=True)
 class Scale:
-    mode: Literal["linear", "log"] = "linear"
+    mode: Literal["linear", "fuel_normalized", "log"] = "linear"
     maximum: float | None = None
 
     def __post_init__(self):
-        if self.mode not in {"linear", "log"}:
+        if self.mode not in {"linear", "fuel_normalized", "log"}:
             raise ValueError(f"Unsupported scale mode {self.mode!r}")
         if self.maximum is not None:
             maximum = number(self.maximum, "scale.maximum")
@@ -206,6 +208,10 @@ class Scene:
     allocation_method: AllocationMethod = "strict"
     show_estimated_edges: bool = True
     sweep_case_ids: tuple[str, ...] = ()
+    background: Literal["flame", "ember", "night", "paper"] | None = None
+    playback_mode: Literal["flow", "cascade"] = "flow"
+    view_mode: Literal["2d", "stage3d"] = "2d"
+    stage: Mapping = field(default_factory=dict)
 
     def __post_init__(self):
         check_version(self.schema_version)
@@ -215,6 +221,24 @@ class Scene:
         _validate_view(self.view, self.show_percentages, self.comparison_case_id)
         if self.theme not in {"dark", "light"}:
             raise ValueError(f"Unsupported theme {self.theme!r}")
+        if self.background not in (None, "flame", "ember", "night", "paper"):
+            raise ValueError(f"Unsupported background {self.background!r}")
+        if self.playback_mode not in ("flow", "cascade"):
+            raise ValueError(f"Unsupported playback_mode {self.playback_mode!r}")
+        if self.view_mode not in ("2d", "stage3d"):
+            raise ValueError(f"Unsupported view_mode {self.view_mode!r}")
+        if not isinstance(self.stage, Mapping) or set(self.stage) - {"depth_mode", "yaw", "pitch", "sway", "expanded_species", "second_element"}:
+            raise ValueError("stage must contain valid camera and depth settings")
+        stage = {"depth_mode": "branch", "yaw": -22.0, "pitch": 18.0, "sway": False, **self.stage}
+        if stage["depth_mode"] not in ("branch", "condition", "element") or type(stage["sway"]) is not bool:
+            raise ValueError("Invalid stage depth mode or sway setting")
+        stage["yaw"] = number(stage["yaw"], "stage.yaw")
+        stage["pitch"] = number(stage["pitch"], "stage.pitch")
+        if not -45 <= stage["yaw"] <= 45 or not 0 <= stage["pitch"] <= 40:
+            raise ValueError("Stage camera outside its bounds")
+        _optional_string(stage.get("expanded_species"), "stage.expanded_species")
+        _optional_string(stage.get("second_element"), "stage.second_element")
+        object.__setattr__(self, "stage", MappingProxyType(stage))
         if self.accounting not in {"net", "gross"}:
             raise ValueError(f"Unsupported accounting {self.accounting!r}")
         if self.candidate_mode not in {"fixed", "dynamic"}:
@@ -335,7 +359,7 @@ def validate_scene(scene: Scene, dataset: Dataset):
         raise ValueError("Scene comparison_frame_index falls outside the comparison case")
     for case_id in scene.sweep_case_ids:
         check_coordinates(case_id)
-    references = set(scene.layout) | set(scene.labels) | set(scene.selection.source_species)
+    references = set(scene.layout) | set(scene.labels) | set(scene.selection.source_species) | set(scene.selection.pinned_species)
     for name in ("start_species", "end_species", "focus_species"):
         species_id = getattr(scene.selection, name)
         if species_id is not None:

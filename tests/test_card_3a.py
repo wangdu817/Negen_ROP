@@ -80,8 +80,8 @@ const shared = computeLayeredLayout([first, second], scene);
 const reversed = computeLayeredLayout([second, first], scene);
 for (const node of nodes) assert.deepEqual(shared.positions.get(node.id), reversed.positions.get(node.id));
 const point = id => shared.positions.get(id);
-assert.ok(point('B').y < point('C').y && point('C').y < point('D').y && point('D').y < point('E').y);
-assert.ok(point('F').layer > point('D').layer);
+assert.ok(point('A').layer < point('B').layer && point('B').layer < point('C').layer);
+assert.equal(shared.metrics.nodeOverlaps, 0);
 assert.deepEqual([point('F').x, point('F').y], [230, 400]);
 assert.equal(shared.layers, 3);
 """)

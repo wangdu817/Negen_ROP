@@ -17,6 +17,7 @@ function serializeSvg({ width, height, title }) {
     "marker-mid", "marker-end", "opacity", "paint-order", "stroke",
     "stroke-dasharray", "stroke-dashoffset", "stroke-linecap", "stroke-linejoin",
     "stroke-opacity", "stroke-width", "text-anchor", "visibility",
+    "mask-image",
   ];
   const originals = [source, ...source.querySelectorAll("*")];
   const copies = [clone, ...clone.querySelectorAll("*")];
@@ -117,6 +118,9 @@ async function render(playwright, settings) {
           currentFrame = frame.index;
         }
         await workbench.evaluate(p => window.RN_PRE_WORKBENCH.setPhase(p), frame.phase ?? 0);
+        if (frame.camera) {
+          await workbench.evaluate(([yaw, pitch]) => window.RN_PRE_WORKBENCH.setCamera(yaw, pitch), frame.camera);
+        }
         const svg = await workbench.evaluate(serializeSvg, { width: settings.width, height: settings.height, title: chapter.title });
         if (!svg.startsWith(`<svg xmlns="${SVG_NS}"`)) throw new Error("Invalid serialized SVG");
         if (canvas) {

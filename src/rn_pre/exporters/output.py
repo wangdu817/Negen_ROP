@@ -7,9 +7,10 @@ import shutil
 import subprocess
 from dataclasses import replace
 from importlib.resources import files
-from math import isfinite
+from math import isfinite, pi, sin
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from typing import Literal
 
 from rn_pre.schemas import Dataset, Scene, validate_scene
 
@@ -36,7 +37,7 @@ def _make_html(payload: dict) -> str:
     encoded = json.dumps(payload, ensure_ascii=False, separators=(",", ":"), allow_nan=False)
     encoded = encoded.replace("<", "\\u003c").replace("\u2028", "\\u2028").replace("\u2029", "\\u2029")
     scripts = [_script("offline-data", f"window.RN_PRE_OFFLINE={encoded};")]
-    for name in ("renderer.js", "workbench.js"):
+    for name in ("renderer.js", "stage3d.js", "workbench.js"):
         content = (_RESOURCES / name).read_text(encoding="utf-8")
         scripts.append(_script(name, content))
         filename = re.escape(name)
@@ -68,10 +69,24 @@ def export_html(dataset: Dataset, scene: Scene, destination: str | Path | None =
             for case in dataset.cases if every_case or case.id in case_ids
         }
 
+    def stage_elements(presentation):
+        if presentation.view_mode != "stage3d":
+            return {}
+        elements = sorted({
+            element for species in dataset.mechanism.species for element in species.composition
+            if element != presentation.selected_element
+        })
+        return {
+            element: analyzed(replace(presentation, selected_element=element))
+            for element in elements
+        }
+
     output = _make_html({
         "dataset": dataset_summary(dataset), "scene": scene.to_dict(),
         "frames": analyzed(scene, every_case=scene.selected_element is None),
         "storyFrames": {story.id: analyzed(_story_scene(scene, story)) for story in scene.stories},
+        "stageElements": stage_elements(scene),
+        "storyStageElements": {story.id: stage_elements(_story_scene(scene, story)) for story in scene.stories},
     })
     if destination is not None:
         _write_text(Path(destination), output)
@@ -170,14 +185,17 @@ def _gif(path: Path, pictures: list[Path], fps: int, *, themes=("dark", "light")
 def export_scene(
     dataset: Dataset, scene: Scene, destination: str | Path, *, frame_index: int | None = None,
     phase: float = 0.0, cycles: int = 2,
-    width: int = 1280, height: int = 720, fps: int = 12, duration_s: float = 4.0,
+    width: int = 1280, height: int = 720, fps: int = 12, duration_s: float | None = None,
     browser_channel: str | None = None,
+    playback_mode: Literal["flow", "cascade"] | None = None,
 ) -> Path:
     """Save offline HTML, vector SVG, a raster PNG or a deterministic GIF."""
     path = Path(destination)
     suffix = path.suffix.lower()
     if suffix not in _FORMATS:
         raise ValueError(f"Unsupported export {suffix!r}. Use .html, .svg, .png or .gif.")
+    if playback_mode is not None:
+        scene = replace(scene, playback_mode=playback_mode)
     if suffix == ".html":
         export_html(dataset, scene, path)
         return path
@@ -186,6 +204,8 @@ def export_scene(
         raise ValueError("Export width and height must be positive integers")
     if not isfinite(phase):
         raise ValueError("Export phase must be finite")
+    if duration_s is None:
+        duration_s = 6.0 if scene.playback_mode == "cascade" else 4.0
     if suffix == ".gif" and (
         type(fps) is not int or not 1 <= fps <= 100 or not 0 < duration_s < float("inf")
         or type(cycles) is not int or cycles < 1
@@ -214,18 +234,25 @@ def export_scene(
         for story, indices in chapters:
             chapter_file = offline
             story_id = story.id if story is not None else None
+            caption = _story_scene(scene, story) if story is not None else scene
             if story is not None and story.snapshot is not None:
                 chapter_file = directory / f"chapter-{len(plan)}.html"
                 export_html(dataset, story.snapshot, chapter_file)
                 themes.add(story.snapshot.theme)
                 story_id = None
             chapter = []
-            for index in indices:
+            for step, index in enumerate(indices):
                 ordinal = len(frames)
                 picture = directory / f"frame-{ordinal:05}{'.svg' if suffix == '.svg' else '.png'}"
-                frame_phase = (ordinal * cycles / frame_count) % 1.0 if suffix == ".gif" else phase % 1.0
+                frame_phase = phase % 1.0
+                if suffix == ".gif":
+                    frame_phase = step / len(indices) if caption.playback_mode == "cascade" else (ordinal * cycles / frame_count) % 1.0
+                camera = None
+                if suffix == ".gif" and caption.view_mode == "stage3d" and caption.stage["sway"]:
+                    frame_phase = step / len(indices)
+                    camera = [caption.stage["yaw"] + 10 * sin(2 * pi * frame_phase), caption.stage["pitch"]]
                 frames.append(picture)
-                chapter.append({"index": index, "phase": frame_phase, "path": str(picture)})
+                chapter.append({"index": index, "phase": frame_phase, "camera": camera, "path": str(picture)})
             plan.append({"story_id": story_id, "title": story.title if story is not None else None,
                          "offline": str(chapter_file), "frames": chapter})
         _render({

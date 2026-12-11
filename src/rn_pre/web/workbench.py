@@ -2,13 +2,13 @@
 
 from dataclasses import asdict
 from functools import lru_cache
-from math import fsum, isfinite
+from math import fsum, isclose, isfinite
 from typing import Mapping
 
-from rn_pre.analysis import ElementFluxGraph, analyze_frame, analyze_fuel_interaction, compute_element_flux, extract_representative, select_candidate_species
+from rn_pre.analysis import ElementFluxGraph, RepresentativeResult, analyze_frame, analyze_fuel_interaction, compute_element_flux, extract_representative, select_candidate_species
 from rn_pre.analysis.element_flux import trace_upstream
 from rn_pre.analysis.fuel_interaction import BLEND_BASES, INLET_ESTIMATE_LABEL
-from rn_pre.schemas import Dataset, RepresentativeRule, Scale, Scene, Selection
+from rn_pre.schemas import Case, Dataset, RepresentativeRule, Scene, Selection
 
 
 def dataset_summary(dataset: Dataset) -> dict:
@@ -46,6 +46,7 @@ def dataset_summary(dataset: Dataset) -> dict:
         "diagnostic_codes": sorted({item.code for item in dataset.diagnostics}),
         "sweep_parameter": sweep_parameter,
         "sweep_case_ids": sweep_case_ids,
+        "case_statuses": tuple(dict(item) for item in dataset.metadata.get("case_statuses", ()) if isinstance(item, Mapping)),
         "mechanism": {
             "name": dataset.mechanism.name,
             "fingerprint": dataset.mechanism.fingerprint,
@@ -57,10 +58,13 @@ def dataset_summary(dataset: Dataset) -> dict:
 
 
 def is_steady(case):
-    return case.metadata.get("converged") is True or case.metadata.get("mode") == "single_steady_state"
+    converged = case.metadata.get("converged")
+    return converged is True or (converged is None and case.metadata.get("mode") == "single_steady_state")
 
 
 def sweep_group(dataset: Dataset) -> tuple[str | None, tuple[str, ...]]:
+    if "sweep_case_ids" in dataset.metadata:
+        return _explicit_sweep(dataset)
     cases = [case for case in dataset.cases if case.conditions and is_steady(case)]
     if len(cases) < 2:
         return None, ()
@@ -79,6 +83,28 @@ def sweep_group(dataset: Dataset) -> tuple[str | None, tuple[str, ...]]:
     return parameter, tuple(sorted(values, key=lambda case_id: values[case_id].value))
 
 
+def _explicit_sweep(dataset: Dataset) -> tuple[str | None, tuple[str, ...]]:
+    parameter = dataset.metadata.get("sweep_parameter")
+    case_ids = dataset.metadata["sweep_case_ids"]
+    if not isinstance(parameter, str) or not isinstance(case_ids, tuple) or not case_ids:
+        return None, ()
+    cases = {case.id: case for case in dataset.cases}
+    values, bases = set(), set()
+    for case_id in case_ids:
+        if not isinstance(case_id, str) or case_id not in cases:
+            return None, ()
+        case = cases[case_id]
+        axis, condition = case.axis, case.conditions.get(parameter)
+        if (not is_steady(case) or condition is None or not isinstance(condition.value, float)
+                or axis.kind != "parameter" or axis.values != (condition.value,) or axis.unit != condition.unit):
+            return None, ()
+        values.add(condition.value)
+        bases.add((condition.unit, condition.basis))
+    if len(values) != len(case_ids) or len(bases) != 1:
+        return None, ()
+    return parameter, case_ids
+
+
 def default_scene(dataset: Dataset) -> Scene:
     """Choose a confirmed steady state when the dataset has one."""
     sweep_parameter, sweep_case_ids = sweep_group(dataset)
@@ -89,16 +115,24 @@ def default_scene(dataset: Dataset) -> Scene:
     )
     frame = len(case.axis.values) - 1
     rule = RepresentativeRule() if is_steady(case) else RepresentativeRule("explicit_frame", frame_index=frame)
-    elements = {atom for item in dataset.mechanism.species for atom, counts in item.composition.items() if counts > 0}
+    species = {item.name: item for item in dataset.mechanism.species}
+    names = {name: item.id for name, item in species.items()}
+    calculation = dataset.metadata.get("calculation_spec", {})
+    mixture = calculation.get("mixture", {}) if isinstance(calculation, Mapping) else {}
+    fuel = mixture.get("fuel", {}) if isinstance(mixture, Mapping) and mixture.get("mode") == "equivalence_ratio" else {}
+    fuel_names = tuple(name for name, value in fuel.items() if name in species and value > 0) if isinstance(fuel, Mapping) else ()
+    element_species = (species[name] for name in fuel_names) if fuel_names else species.values()
+    elements = {atom for item in element_species for atom, counts in item.composition.items() if counts > 0}
     selected_element = next((atom for atom in ("C", "N", "H", "O") if atom in elements), min(elements, default=None))
-    names = {item.name: item.id for item in dataset.mechanism.species}
     focus = names.get("CO") if selected_element == "C" else None
     if focus is None:
         focus = next(
             (item.id for item in dataset.mechanism.species if item.composition.get(selected_element, 0) > 0),
             dataset.mechanism.species[0].id,
         )
-    start = names.get("CH4") if selected_element == "C" else None
+    start = next((names[name] for name in fuel_names if species[name].composition.get(selected_element, 0) > 0), None)
+    if not mixture and selected_element == "C":
+        start = names.get("CH4")
     methane_hydrogen_preset = dataset.source.kind == "cantera_psr_sweep" and sweep_parameter == "h2_mole_fraction" and sweep_case_ids == (
         "psr-steady-H2-00", "psr-steady-H2-30", "psr-steady-H2-60",
     )
@@ -110,10 +144,120 @@ def default_scene(dataset: Dataset) -> Scene:
     )
     return Scene(
         dataset.fingerprint, case.id, frame_index=frame, selection=selection,
-        selected_element=selected_element, scale=Scale(mode="log"),
+        selected_element=selected_element, allocation_method="group_match",
         representative_rule=rule, analysis_mode="condition_sweep" if sweep_case_ids else "representative",
         sweep_case_ids=sweep_case_ids,
     )
+
+
+def _display_condition(value, unit=""):
+    if value is None:
+        return "未记录"
+    text = f"{value:g}" if isinstance(value, (int, float)) else str(value)
+    return f"{text} {unit}" if unit and unit != "1" else text
+
+
+def _teaching_equivalence_ratio(dataset: Dataset, case: Case, configuration: Mapping) -> float | None:
+    mechanism = dataset.mechanism
+    mechanism_source = mechanism.source
+    default_inlet = "CH4:1,O2:2,N2:7.52"
+    if (
+        dataset.source.kind != "cantera_psr"
+        or not dataset.source.metadata.get("cantera_version")
+        or dataset.metadata.get("preset_purpose") != "教学演示，可编辑预设"
+        or mechanism.name != "gri30"
+        or mechanism_source is None
+        or (mechanism_source.kind, mechanism_source.name) != ("cantera_yaml", "gri30.yaml")
+        or configuration.get("mechanism") != "gri30.yaml"
+        or configuration.get("inlet_composition") != default_inlet
+        or "inlet_composition" in case.conditions
+    ):
+        return None
+
+    inlet = dataset.metadata.get("inlet_mole_fractions")
+    if not isinstance(inlet, tuple) or len(inlet) != len(mechanism.species):
+        return None
+    mixture = {species.name: (dict(species.composition), amount)
+               for species, amount in zip(mechanism.species, inlet, strict=True) if amount}
+    expected = {"CH4": ({"C": 1, "H": 4}, 1), "O2": ({"O": 2}, 2), "N2": ({"N": 2}, 7.52)}
+    if mixture.keys() != expected.keys() or any(
+        mixture[name][0] != formula
+        or not isinstance(mixture[name][1], (int, float))
+        or not isclose(mixture[name][1], amount / 10.52, rel_tol=1e-12)
+        for name, (formula, amount) in expected.items()
+    ):
+        return None
+    # Complete oxidation of one mole of CH4 requires the two moles of O2 at this inlet.
+    return 1.0
+
+
+def _condition_banner(dataset: Dataset, case: Case, representative: RepresentativeResult) -> dict:
+    conditions = case.conditions
+    configuration = case.metadata.get("configuration", dataset.metadata.get("configuration", {}))
+    if not isinstance(configuration, Mapping):
+        configuration = {}
+
+    def reported(name, default):
+        condition = conditions.get(name)
+        return (condition.value, condition.unit) if condition else default
+
+    def state(name):
+        values = getattr(case.state, name)
+        frame = representative.selected_frame_index
+        return values[frame] if values is not None and frame is not None else None
+
+    model, _ = reported("reactor_model", (None, "1"))
+    if model is None and dataset.source.kind.startswith("cantera_psr"):
+        model = "psr_adiabatic" if configuration.get("energy_mode") == "adiabatic" else "psr_isothermal"
+    model = {"psr_isothermal": "等温 PSR", "psr_adiabatic": "绝热 PSR", "ignition_0d": "零维着火", "premix_1d": "一维预混火焰"}.get(model, model or "反应器未记录")
+
+    kind = representative.rule_kind
+    rule_names = {"ignition_max_dtdt": "温升速率峰值", "ignition_oh_peak": "OH 峰值", "time_integral": "时间积分", "distance_integral": "空间积分"}
+    if kind in rule_names:
+        state_label = rule_names[kind]
+    elif kind == "steady" and is_steady(case):
+        state_label = "已确认稳态"
+    else:
+        state_label = "指定终点" if representative.selected_frame_index == len(case.axis.values) - 1 else "指定帧"
+    if representative.interval is not None:
+        start, end = representative.interval
+        state_label += f" {start:g}–{end:g} {representative.coordinate_unit}"
+
+    inlet = configuration.get("inlet_composition")
+    if isinstance(inlet, str):
+        inlet = f"入口摩尔配比 {inlet}"
+    composition, _ = reported("inlet_composition", (inlet, "1"))
+    mixture = _display_condition(composition)
+    temperature = state("temperature")
+    if temperature is None:
+        temperature, unit = reported("temperature", (configuration.get("temperature_k"), "K"))
+    else:
+        unit = "K"
+    temperature_text = _display_condition(temperature, unit)
+    inlet_temperature, inlet_unit = reported("inlet_temperature", (configuration.get("temperature_k"), "K"))
+    if isinstance(inlet_temperature, (int, float)) and isinstance(temperature, (int, float)) and not isclose(inlet_temperature, temperature, rel_tol=1e-6):
+        temperature_text = f"入口 {_display_condition(inlet_temperature, inlet_unit)} / 代表态 {temperature_text}"
+
+    pressure, pressure_unit = reported("pressure", (configuration.get("pressure_pa"), "Pa"))
+    pressure_state = state("pressure")
+    pressure_text = _display_condition(pressure, pressure_unit)
+    if pressure is None and pressure_state is not None:
+        pressure_text = _display_condition(pressure_state, "Pa")
+    elif pressure_state is not None and isinstance(pressure, (int, float)) and pressure_unit == "Pa" and not isclose(pressure, pressure_state, rel_tol=1e-6):
+        pressure_text += f" / 代表态 {_display_condition(pressure_state, 'Pa')}"
+    residence_time = _display_condition(*reported("residence_time", (configuration.get("residence_time_s"), "s")))
+    phi, phi_unit = reported("equivalence_ratio", (None, "1"))
+    if phi is None:
+        phi = _teaching_equivalence_ratio(dataset, case, configuration)
+    phi_text = None if phi is None else _display_condition(phi, phi_unit)
+    summary = [dataset.mechanism.name, f"{model} {state_label}", mixture,
+               f"T={temperature_text}", f"P={pressure_text}", f"τ={residence_time}"]
+    phi_label = f"φ={phi_text or '未记录'}"
+    if phi_label not in mixture:
+        summary.append(phi_label)
+    return {"mechanism": dataset.mechanism.name, "model": model, "state_label": state_label, "mixture": mixture,
+            "temperature": temperature_text, "pressure": pressure_text, "residence_time": residence_time,
+            "equivalence_ratio": phi_text, "summary": " · ".join(summary)}
 
 
 def competition_summary(graph: ElementFluxGraph, focus_species: str) -> dict:
@@ -213,12 +357,15 @@ class Workbench:
 
     def _element_graph(self, scene, representative):
         limits = asdict(scene.selection)
-        limits.pop("start_species")
+        start = limits.pop("start_species")
+        sources = scene.selection.source_species
+        if start is not None:
+            sources = tuple(dict.fromkeys((start, *sources)))
         estimation_method = scene.allocation_method if scene.allocation_method != "strict" else "group_match"
         return compute_element_flux(
             self.dataset, representative, scene.selected_element, accounting=scene.accounting,
             estimation_method=estimation_method, include_estimated=scene.show_estimated_edges,
-            source_species=scene.selection.source_species, **limits,
+            source_species=sources, pinned_species=scene.selection.pinned_species, **limits,
         )
 
     def _fuel_payload(self, scene, representative):
@@ -257,12 +404,19 @@ class Workbench:
     def representative_analysis(self, scene: Scene, case_id: str, frame_index: int | None = None) -> dict:
         """Return the selected representative and, when requested, an element graph."""
         representative = self._representative(scene, case_id, frame_index)
-        result = {"representative": asdict(representative)}
+        result = {"representative": asdict(representative),
+                  "condition_banner": _condition_banner(self.dataset, self.cases[case_id], representative)}
         result.update(self._fuel_payload(scene, representative))
         if scene.selected_element is None:
             return result
         graph = self._element_graph(scene, representative)
         result["element_flux"] = asdict(graph)
+        visible = {node["id"] for node in graph.nodes}
+        result["filtered_species"] = {
+            "element": graph.element,
+            "visible_species": tuple(name for name, value in graph.species_throughput if value > 0 and name in visible),
+            "other_element_species": tuple(name for name, value in graph.species_throughput if value > 0 and name not in visible),
+        }
         if scene.view == "competition" and scene.selection.focus_species is not None:
             result["competition"] = competition_summary(graph, scene.selection.focus_species)
         if scene.view == "trace":

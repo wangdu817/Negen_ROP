@@ -1,7 +1,7 @@
 (() => {
   "use strict";
 
-  const { renderGraph, renderElementGraph, updateFlowPhase, svgElement, formatNumber, percent } = window.ReactionMap;
+  const { renderGraph, renderElementGraph, updateFlowPhase, updateCascadePhase, svgElement, formatNumber, percent } = window.ReactionMap;
   const byId = id => document.getElementById(id);
   const offline = window.RN_PRE_OFFLINE;
   const defaultSelection = {
@@ -9,7 +9,7 @@
     max_species: 12, max_edges: 24, threshold: 0, threshold_mode: "relative",
   };
   const settings = {
-    "start-species": "start_species", "end-species": "end_species", "focus-species": "focus_species",
+    "start-species": "start_species", "end-species": "end_species",
     "max-species": "max_species", "max-edges": "max_edges", "threshold-mode": "threshold_mode", threshold: "threshold",
   };
   const axisNames = { time: "时间轴", distance: "位置轴", parameter: "扫描轴", frame: "帧索引" };
@@ -17,18 +17,23 @@
   const edgeDirections = { forward: "正向", reverse: "逆向", net_forward: "净正向", net_reverse: "净逆向" };
   const fileName = "reaction-map-scene.json";
   const CYCLE_DURATION_MS = 2000;
+  const CASCADE_DURATION_MS = 6000;
   const motionPreference = window.matchMedia("(prefers-reduced-motion: reduce)");
   let dataset, cases, species, reactions, scene, activeStoryId;
   let sourceChoice = "current";
   let sweepGraphs = [];
+  let stageLayers = [], stageAssignment, stageLayout, stageTransition, stageAnimation, stageCamera;
+  let stageLayerSelection = 0;
   let primary, comparison, currentReaction, layout, timer, statusTimer;
   let selectedElementEdge;
   let selectedElementSpecies;
   let activeBridge;
+  let currentCalculationYaml;
   let traceDepth = 4;
   let evidenceOpen = false;
   let ropEvidence = false;
   let flowPhase = 0;
+  let cascadeOrigin;
   let visualTick;
   let explicitPhase = false;
   let visualPaused = false;
@@ -48,7 +53,7 @@
     const init = data === undefined ? undefined : {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify(data),
+      body: data instanceof File ? data : JSON.stringify(data),
     };
     const response = await fetch(url, init);
     if (!response.ok) {
@@ -96,7 +101,7 @@
     return {
       schema_version: dataset.schema_version, dataset_fingerprint: dataset.fingerprint,
       case_id: caseData.id, id: "scene", layout: {}, labels: {}, view: "relay", theme: "dark",
-      scale: { mode: "log", maximum: null }, interval: null, bookmarks: [], stories: [],
+      scale: { mode: "linear", maximum: null }, interval: null, bookmarks: [], stories: [],
       show_percentages: true, accounting: "net", candidate_mode: "fixed",
       selection: {
         ...defaultSelection, start_species: choose("CH4", null),
@@ -107,7 +112,7 @@
       analysis_mode: "representative",
       representative_rule: representativeRule("steady"),
       selected_element: null, allocation_method: "strict", show_estimated_edges: true,
-      sweep_case_ids: [],
+      sweep_case_ids: [], view_mode: "2d", stage: {},
     };
   }
 
@@ -140,9 +145,7 @@
 
   function fillSelectors() {
     const choices = [...species.values()].map(item => [item.id, item.name]);
-    for (const id of ["start-species", "end-species", "focus-species", "rop-focus"]) {
-      appendOptions(byId(id), choices, "未指定");
-    }
+    appendOptions(byId("rop-focus"), choices, "未指定");
     const elements = new Set();
     for (const item of species.values()) {
       for (const [symbol, count] of Object.entries(item.composition)) {
@@ -151,6 +154,32 @@
     }
     appendOptions(byId("selected-element"), [...elements].sort().map(symbol => [symbol, symbol]), "物种 ROP");
     syncFuelSelector();
+  }
+
+  function syncPathSelectors(graph, filtered) {
+    const selectedElement = scene.selected_element;
+    const eligible = [...species.values()].filter(item => !selectedElement || item.composition[selectedElement] > 0);
+    const hasCurrentFilters = filtered?.element === selectedElement && filtered != null;
+    const visible = hasCurrentFilters ? filtered.visible_species : [...(graph?.nodes ?? [])]
+      .sort((left, right) => (right.total_in + right.total_out) - (left.total_in + left.total_out))
+      .map(item => item.id);
+    const others = hasCurrentFilters ? filtered.other_element_species : eligible.filter(item => !visible.includes(item.id)).map(item => item.id);
+    for (const [id, key] of [["start-species", "start_species"], ["end-species", "end_species"], ["pinned-species", "pinned_species"]]) {
+      const field = byId(id);
+      const selection = key === "pinned_species" ? scene.selection[key] ?? [] : [scene.selection[key]];
+      if (!selectedElement) {
+        appendOptions(field, eligible.map(item => [item.id, item.name]), field.multiple ? undefined : "未指定");
+      } else {
+        const currentGroup = element("optgroup", undefined, { attrs: { label: "当前图中物种（按通量降序）" } });
+        const otherGroup = element("optgroup", undefined, { attrs: { label: `机理中其他含 ${selectedElement} 物种` } });
+        for (const [group, entries] of [[currentGroup, visible], [otherGroup, others]]) {
+          appendOptions(group, entries.flatMap(value => species.has(value) ? [[value, species.get(value).name]] : []));
+        }
+        field.replaceChildren(...(field.multiple ? [] : [element("option", "未指定", { attrs: { value: "" } })]), currentGroup, otherGroup);
+      }
+      for (const option of field.options) option.selected = selection.includes(option.value);
+      if (!field.multiple && field.selectedIndex === -1) field.value = "";
+    }
   }
 
   function syncControls() {
@@ -174,14 +203,12 @@
     byId("analysis-mode").querySelector('[value="time_series"]').disabled = !dataset.cases.some(item => item.axis.values.length > 1);
     byId("selected-element").value = scene.selected_element ?? "";
     syncFuelSelector();
-    byId("strict-only").checked = scene.show_estimated_edges === false;
-    byId("strict-only").disabled = !!offline || !scene.selected_element;
     document.documentElement.dataset.theme = scene.theme;
     for (const [id, key] of Object.entries(settings)) {
       const value = scene.selection[key];
       byId(id).value = key === "threshold" && scene.selection.threshold_mode === "relative" ? value * 100 : value ?? "";
     }
-    byId("threshold-label").textContent = scene.selection.threshold_mode === "relative" ? "占比（%）" : "kmol/(m³·s)";
+    byId("threshold-label").textContent = scene.selection.threshold_mode === "relative" ? "最小显示占比（%）" : "最小显示通量";
     byId("threshold").max = scene.selection.threshold_mode === "relative" ? 100 : "";
     byId("accounting").value = scene.accounting;
     byId("candidate-mode").value = scene.candidate_mode;
@@ -189,6 +216,7 @@
     byId("scale").value = scene.scale.mode;
     byId("scale-maximum").value = scene.scale.maximum ?? "";
     byId("theme").value = scene.theme;
+    byId("background").value = scene.background ?? (scene.theme === "light" ? "paper" : "flame");
     byId("interval-start").max = byId("interval-end").max = caseData.axis.values.length;
     byId("interval-start").value = (indices[0] ?? 0) + 1;
     byId("interval-end").value = (indices.at(-1) ?? 0) + 1;
@@ -209,7 +237,7 @@
     }
     if (offline) {
       byId("export-menu").hidden = true;
-      const inputs = [...Object.keys(settings), "dataset-source", "analysis-mode", "selected-element", "accounting", "candidate-mode", "interval-start", "interval-end",
+      const inputs = [...Object.keys(settings), "pinned-species", "dataset-source", "analysis-mode", "selected-element", "accounting", "candidate-mode", "interval-start", "interval-end",
         "comparison-case", "comparison-frame", "reset-layout", "open-scene", "export-html", "add-bookmark"];
       for (const id of inputs) byId(id).disabled = true;
       byId("new-story").hidden = true;
@@ -225,6 +253,138 @@
     return (await request("api/frame", { scene, case_id: caseId, frame })).json();
   }
 
+  function stageSettings() {
+    return { depth_mode: "branch", yaw: -22, pitch: 18, sway: false, ...scene.stage };
+  }
+
+  function stageElements() {
+    return [...new Set([...species.values()].flatMap(node => Object.keys(node.composition ?? {})))]
+      .filter(atom => atom !== scene.selected_element).sort();
+  }
+
+  function otherStageElement() {
+    const atoms = stageElements();
+    const saved = stageSettings().second_element;
+    if (atoms.includes(saved)) return saved;
+    return atoms.includes("N") ? "N" : atoms[0];
+  }
+
+  async function stageResults(entries, stage) {
+    const layers = entries.map(([id, result]) => ({ graph: elementGraph(result), condition: result.condition_banner, id }))
+      .filter(layer => layer.graph);
+    if (stage.depth_mode !== "element" || !layers.length) return layers;
+    const atom = otherStageElement();
+    if (!atom) return layers;
+    const id = scene.case_id, frame = scene.frame_index;
+    try {
+      const result = offline
+        ? offline.storyStageElements?.[activeStoryId]?.[atom]?.[id]?.[frame] ?? offline.stageElements?.[atom]?.[id]?.[frame]
+        : await (await request("api/frame", { scene: { ...scene, selected_element: atom }, case_id: id, frame })).json();
+      const graph = elementGraph(result);
+      return graph ? [layers[0], { graph, condition: result.condition_banner, id }] : layers;
+    } catch (error) {
+      note(error.message, true);
+      return layers;
+    }
+  }
+
+  function syncStageControls() {
+    const enabled = !!scene.selected_element;
+    const active = enabled && scene.view_mode === "stage3d";
+    const settings = stageSettings();
+    byId("view-mode").disabled = !enabled;
+    byId("view-mode").value = active ? "stage3d" : "2d";
+    byId("stage-controls").hidden = !active;
+    byId("stage-depth").value = settings.depth_mode;
+    byId("stage-sway").checked = settings.sway;
+    byId("stage-element-field").hidden = settings.depth_mode !== "element";
+    const select = byId("stage-element");
+    const atoms = stageElements();
+    const values = offline ? atoms.filter(atom => atom === otherStageElement()
+      || !!offline.stageElements?.[atom] || !!offline.storyStageElements?.[activeStoryId]?.[atom]) : atoms;
+    select.replaceChildren(...values.map(atom => element("option", atom, { attrs: { value: atom } })));
+    select.value = otherStageElement() ?? "";
+  }
+
+  function setCamera(yaw, pitch, { save = false } = {}) {
+    if (!Number.isFinite(yaw) || !Number.isFinite(pitch)) throw new TypeError("机位角度无效。");
+    const camera = { yaw: Math.max(-45, Math.min(45, yaw)), pitch: Math.max(0, Math.min(40, pitch)) };
+    if (save) {
+      scene.stage = { ...stageSettings(), ...camera };
+      stageCamera = undefined;
+    } else stageCamera = camera;
+    paint();
+  }
+
+  function expandStage(root) {
+    const settings = stageSettings();
+    const graph = stageLayers[0]?.graph;
+    if (!graph || (settings.expanded_species !== root && graph.edges.filter(edge => edge.src === root).length < 2)) return;
+    const previous = settings.expanded_species;
+    const expanded = previous === root ? null : root;
+    const before = previous ? window.RNStage3D.branchMembers(graph, previous) : null;
+    const after = expanded ? window.RNStage3D.branchMembers(graph, expanded) : null;
+    scene.stage = { ...settings, expanded_species: expanded };
+    cancelAnimationFrame(stageAnimation);
+    stageAnimation = undefined;
+    if (motionPreference.matches) {
+      stageTransition = undefined;
+      paint();
+      return;
+    }
+    let start;
+    const animate = now => {
+      start ??= now;
+      const t = Math.min(1, (now - start) / 600);
+      stageTransition = { before, after, progress: t * t * (3 - 2 * t) };
+      if (t >= 1) stageTransition = undefined;
+      paint();
+      if (t < 1) stageAnimation = requestAnimationFrame(animate);
+    };
+    stageAnimation = requestAnimationFrame(animate);
+  }
+
+  function renderStageOrPlane(svg, graph, options, comparisonOptions) {
+    delete svg.dataset.stage3d;
+    delete svg.dataset.stageFlat;
+    delete svg.dataset.stageMetrics;
+    delete svg.dataset.stageRenderMs;
+    const saved = stageSettings();
+    const stage = { ...saved, ...stageCamera };
+    const active = scene.view_mode === "stage3d" && window.RNStage3D && stageLayers.length;
+    const front = stage.depth_mode === "branch" && stage.yaw === 0 && stage.pitch === 0;
+    if (!active || front) {
+      return renderElementGraph(svg, graph, active ? { ...options, onMove: null } : options, comparisonOptions);
+    }
+    const layers = stage.depth_mode === "branch" ? stageLayers.slice(0, 1) : stageLayers;
+    const { branchMembers, render } = window.RNStage3D;
+    let expansion;
+    if (stage.depth_mode === "branch") {
+      const selected = saved.expanded_species ? branchMembers(graph, saved.expanded_species) : null;
+      const weight = (group, id) => group ? Number(group.has(id)) : 0;
+      if (stageTransition) {
+        const { before, after, progress } = stageTransition;
+        expansion = { weight: id => (1 - progress) * weight(before, id) + progress * weight(after, id) };
+      } else if (selected) expansion = { weight: id => weight(selected, id) };
+    }
+    const rendered = render(svg, layers, {
+      ...options, stage, expansion, layout: stageLayout, assignment: stageAssignment,
+      scaleGraphs: stage.depth_mode === "branch" ? options.graphs : undefined,
+      onSpeciesSelect: (id, index) => {
+        stageLayerSelection = index;
+        options.onSpeciesSelect?.(id);
+        if (stage.depth_mode === "branch") expandStage(id);
+      },
+      onEdgeSelect: (key, index) => {
+        stageLayerSelection = index;
+        options.onEdgeSelect?.(key);
+      },
+    });
+    stageLayout = rendered.layout;
+    stageAssignment = rendered.assignment;
+    return rendered;
+  }
+
   function refresh() {
     syncControls();
     const serial = ++nextRender;
@@ -237,10 +397,18 @@
     }
     if (view === "comparison" && comparisonId) frames.set(comparisonId, comparisonFrame ?? 0);
     pending = Promise.all(Array.from(frames, async ([id, index]) => [id, await analysisFor(id, index)]))
-      .then(entries => {
+      .then(async entries => {
         if (serial !== nextRender) return;
         const results = new Map(entries);
         const main = results.get(caseId);
+        const ordered = [...new Set([caseId, ...sweep, comparisonId].filter(Boolean))]
+          .filter(id => results.has(id) && (id === caseId || sweep.includes(id) || view === "comparison"))
+          .map(id => [id, results.get(id)]);
+        const layers = scene.view_mode === "stage3d" ? await stageResults(ordered, stageSettings()) : [];
+        if (serial !== nextRender) return;
+        stageLayers = layers;
+        stageLayout = stageAssignment = undefined;
+        stageLayerSelection = 0;
         const other = view === "comparison" && comparisonId ? results.get(comparisonId) : undefined;
         primary = { result: main, caseData: { ...currentCase(), frame: main.representative?.selected_frame_index ?? frame } };
         const otherFrame = other?.representative?.selected_frame_index ?? comparisonFrame ?? 0;
@@ -258,6 +426,7 @@
 
   function paint() {
     if (!primary) return;
+    syncStageControls();
     const graph = byId("reaction-graph");
     const previousNodeId = document.activeElement?.getAttribute("data-node-id");
     const previousEdgeKey = document.activeElement?.matches(":focus-visible")
@@ -269,6 +438,11 @@
       setEvidenceOpen(true);
       selectedElementSpecies = id;
       currentReaction = selectedElementEdge = undefined;
+      ropEvidence = false;
+      if (elementFlux && scene.view !== "competition") {
+        paint();
+        return;
+      }
       if (offline) {
         paint();
         return;
@@ -283,8 +457,8 @@
     const renderOptions = { scene, caseData: primary.caseData, mechanismName: dataset.mechanism.name, onMove };
     let rendered;
     if (elementFlux) {
-      rendered = renderElementGraph(graph, elementFlux, {
-        ...renderOptions, phase: flowPhase, representative: result.representative,
+      const elementOptions = {
+        ...renderOptions, phase: flowPhase, cascade: cascadeEnabled(), representative: result.representative, conditionBanner: result.condition_banner,
         graphs: !compareFlux && sweepGraphs.length ? sweepGraphs : undefined,
         trace: scene.view === "trace" ? traceAtDepth(result.upstream) : undefined,
         selectedEdgeKey: selectedElementEdge, onSpeciesSelect: onSpecies,
@@ -296,7 +470,10 @@
           paint();
           graph.dispatchEvent(new CustomEvent("element-edge-select", { bubbles: true, detail: { edgeKey: selectedElementEdge } }));
         },
-      }, compareFlux ? { graph: compareFlux, caseData: comparison.caseData, representative: comparison.result.representative } : undefined);
+      };
+      const comparisonOptions = compareFlux ? { graph: compareFlux, caseData: comparison.caseData,
+        representative: comparison.result.representative, conditionBanner: comparison.result.condition_banner } : undefined;
+      rendered = renderStageOrPlane(graph, elementFlux, elementOptions, comparisonOptions);
     } else {
       rendered = renderGraph(graph, result, {
         ...renderOptions, layout, reactions, reactionId: currentReaction, onSpecies,
@@ -317,12 +494,7 @@
         .find(item => item.getAttribute("data-edge-key") === previousEdgeKey)?.focus({ preventScroll: true });
     }
     byId("rate-unit").textContent = (elementFlux ?? result).unit;
-    byId("coverage").hidden = !elementFlux;
-    if (elementFlux) {
-      const total = elementFlux.total_element_flux;
-      byId("allocation-coverage").textContent = percent(elementFlux.allocation_coverage);
-      byId("unallocated-share").textContent = percent(total ? elementFlux.unallocated_flux / total : 0);
-    }
+    syncPathSelectors(elementFlux, result.filtered_species);
     const speciesCount = elementFlux ? rendered.graph.nodes.length : rendered.graph.nodes.filter(item => item.type === "species").length;
     byId("counts").textContent = `${speciesCount} 个物种 · ${rendered.graph.edges.length} 条连线`;
     byId("graph-caption").textContent = elementFlux
@@ -342,9 +514,13 @@
     if (comparison && comparison.result.accounting !== result.accounting) {
       notices.push("两个工况当前使用不同的贡献口径，证据栏省略差值。");
     }
+    const distinctNotices = [...new Set(notices)];
+    const methodNotes = distinctNotices.filter(value => value.startsWith("物种对的双向通量相抵"));
+    byId("audit-diagnostics").replaceChildren(...methodNotes.map(value => element("p", value)));
+    const warnings = distinctNotices.filter(value => !methodNotes.includes(value));
     const diagnostics = byId("diagnostics");
-    diagnostics.replaceChildren(...[...new Set(notices)].map(value => element("p", value)));
-    diagnostics.hidden = !notices.length;
+    diagnostics.replaceChildren(...warnings.map(value => element("p", value)));
+    diagnostics.hidden = !warnings.length;
     paintCompetition(result.competition);
     paintTraceControls(result.upstream, elementFlux);
     paintComparison(result.comparison);
@@ -482,7 +658,6 @@
     const button = byId("evidence-toggle");
     button.setAttribute("aria-expanded", open);
     button.setAttribute("aria-label", open ? "收起反应证据" : "展开反应证据");
-    byId("collapsed-coverage").hidden = open || !elementGraph(primary?.result);
   }
 
   function highlightElementBranch(key) {
@@ -503,7 +678,7 @@
     }).catch(() => {});
   }
 
-  function competitionColumn(summary, direction) {
+  function competitionColumn(summary, direction, prefix = "competition") {
     const incoming = direction === "incoming";
     const rows = summary[direction];
     const total = summary[direction + "_total"];
@@ -511,7 +686,7 @@
     const label = incoming ? "流入来源（生成）" : "流出去向（消耗）";
     const column = element("section", undefined, {
       className: `competition-column ${incoming ? "produce" : "consume"}`,
-      attrs: { id: `competition-${direction}` },
+      attrs: { id: `${prefix}-${direction}` },
     });
     const amount = value => `${formatNumber(value, 6)} ${summary.unit}`;
     const heading = element("header");
@@ -520,19 +695,25 @@
     const list = element("div", undefined, { className: "competition-branches" });
     for (const row of rows) {
       const key = `${row.src}->${row.dst}`;
-      const basis = row.basis === "unique" ? "严格" : "含估算";
       const button = element("button", undefined, {
         className: "competition-branch",
-        attrs: { type: "button", "data-branch-id": key, title: `${row.src} → ${row.dst} · ${amount(row.value)} · ${percent(row.share)} · ${basis}` },
+        attrs: { type: "button", "data-branch-id": key, title: `${row.src} → ${row.dst} · ${amount(row.value)} · ${percent(row.share)}` },
       });
       const track = element("i", undefined, { className: "branch-track", attrs: { "aria-hidden": "true" } });
-      const bar = element("i", undefined, { className: row.basis !== "unique" ? "estimated" : undefined });
+      const bar = element("i");
       bar.style.width = `${Math.min(100, Math.max(0, row.share * 100))}%`;
       track.append(bar);
       const value = amount(row.value) + (scene.show_percentages && row.share != null ? ` · ${percent(row.share)}` : "");
-      button.append(element("strong", row.neighbor), element("span", basis, { className: "branch-basis" }),
-        element("span", value, { className: "branch-value" }), track);
-      button.addEventListener("click", () => openCompetitionBranch(key));
+      button.append(element("strong", row.neighbor), element("span", value, { className: "branch-value" }), track);
+      button.addEventListener("click", () => {
+        if (offline) {
+          selectedElementEdge = key;
+          selectedElementSpecies = undefined;
+          paint();
+        } else {
+          openCompetitionBranch(key);
+        }
+      });
       for (const [event, active] of [["mouseenter", true], ["focus", true], ["mouseleave", false], ["blur", false]]) {
         button.addEventListener(event, () => highlightElementBranch(active ? key : selectedElementEdge));
       }
@@ -555,13 +736,31 @@
       document.querySelector(".canvas").before(panel);
     }
     panel.hidden = false;
+    const flux = elementGraph(primary.result);
+    const field = element("select", undefined, { attrs: { id: "competition-node" } });
+    appendOptions(field, visibleChoices(flux), "未指定");
+    field.value = scene.selection.focus_species ?? "";
+    field.disabled = !!offline;
+    field.addEventListener("change", () => {
+      scene.selection.focus_species = field.value || null;
+      selectedElementSpecies = scene.selection.focus_species;
+      selectedElementEdge = undefined;
+      refresh();
+    });
+    const label = element("label", "当前分析节点", { className: "analysis-node-label" });
+    label.append(field);
     if (!summary || summary.incoming_total === null) {
-      panel.replaceChildren(element("p", "请选择含追踪元素且位于当前图中的关注物种。"));
+      panel.replaceChildren(label, element("p", "请选择图中的物种。"));
       return;
     }
     const columns = element("div", undefined, { className: "competition-columns" });
     columns.append(competitionColumn(summary, "incoming"), competitionColumn(summary, "outgoing"));
-    panel.replaceChildren(element("h3", `${summary.species_id} · ${summary.element} 元素分支`), columns);
+    panel.replaceChildren(label, columns);
+  }
+
+  function visibleChoices(graph) {
+    return graph.nodes.filter(item => species.get(item.id)?.composition[graph.element] > 0)
+      .map(item => [item.id, item.label]);
   }
 
   function traceAtDepth(trace) {
@@ -584,7 +783,7 @@
       const fields = element("div", undefined, { className: "field-pair" });
       const target = element("select", undefined, { attrs: { id: "trace-target" } });
       const depth = element("select", undefined, { attrs: { id: "trace-depth" } });
-      const targetLabel = element("label", "目标物种");
+      const targetLabel = element("label", "追溯目标物种");
       const depthLabel = element("label", "追溯深度");
       targetLabel.append(target);
       depthLabel.append(depth);
@@ -601,9 +800,7 @@
     }
     panel.hidden = false;
     const target = byId("trace-target");
-    const choices = Array.from(species.values()).filter(item => item.composition[flux.element] > 0)
-      .map(item => [item.id, item.name]);
-    appendOptions(target, choices, "未指定");
+    appendOptions(target, visibleChoices(flux), "未指定");
     target.disabled = !!offline;
     target.value = trace?.target ?? "";
     byId("trace-depth").value = traceDepth;
@@ -649,14 +846,14 @@
   function buildReactionRow(item, detail, className = "") {
     const row = element("li");
     const heading = element("div", undefined, { className: "reaction-name" });
-    heading.append(element("strong", `#${item.original_number}`), " " + item.equation);
+    heading.append(element("span", item.equation), element("small", `#${item.original_number}`));
     row.append(heading, element("div", detail, { className: `reaction-basis ${className}` }));
     return row;
   }
 
   function paintUnallocated(graph) {
-    byId("collapsed-coverage-value").textContent = percent(graph.allocation_coverage);
-    byId("unallocated-context").textContent = `严格分配覆盖率 ${percent(graph.allocation_coverage)}`;
+    const unallocated = graph.total_element_flux ? graph.unallocated_flux / graph.total_element_flux : 0;
+    byId("unallocated-context").textContent = `唯一分配覆盖率 ${percent(graph.allocation_coverage)} · 未唯一分配占比 ${percent(unallocated)}`;
     byId("unallocated-reactions").replaceChildren(...graph.top_unallocated.map(item => buildReactionRow(
       item, `${formatNumber(item.flux)} ${graph.unit} · 占总元素通量 ${percent(item.share_of_total)}`, "estimated",
     )));
@@ -681,20 +878,29 @@
         element("h3", `${edge.src} → ${edge.dst}`, { className: "edge-title" }),
         evidenceQuantities([
           ["边总通量", value(edge.value)],
-          ["严格分配", value(edge.strict_value)],
-          ["估算分配", value(edge.estimated_value)],
           ["筛前总出通量分母", value(source?.total_out), "edge-outflow"],
           ["占筛前总出通量", percent(edge.share_of_src_out)],
         ]),
       );
       const members = element("ol", undefined, { className: "reaction-list", attrs: { id: "edge-reactions" } });
+      const audits = element("ol", undefined, { className: "reaction-list" });
       const ordered = [...edge.reactions].sort((a, b) => b.flux - a.flux || a.original_number - b.original_number);
       for (const item of ordered) {
         const basis = { unique: "严格", group_match: "组成匹配估算", proportional: "比例分配估算" }[item.basis];
         const companion = item.companion_species?.length ? ` · 伴随 ${item.companion_species.join("、")}` : "";
-        const detail = `${value(item.flux)} · ${basis} · ${edgeDirections[item.direction]}${companion}`;
-        members.append(buildReactionRow(item, detail, item.basis === "unique" ? "" : "estimated"));
+        const share = edge.value > 0 ? item.flux / edge.value : 0;
+        const row = buildReactionRow(item, `${value(item.flux)} · 占该流带 ${(share * 100).toFixed(1)}%${companion}`);
+        const track = element("div", undefined, { className: "reaction-flux-track", attrs: { "aria-hidden": "true" } });
+        const bar = element("i", undefined, { className: "reaction-flux-bar", attrs: { "data-flux": item.flux, "data-edge-value": edge.value } });
+        bar.style.width = `${Math.max(0, Math.min(100, share * 100))}%`;
+        track.append(bar);
+        row.insertBefore(track, row.lastElementChild);
+        members.append(row);
+        audits.append(buildReactionRow(item, `${basis} · ${edgeDirections[item.direction]}`, item.basis === "unique" ? "" : "estimated"));
       }
+      byId("edge-audit").append(evidenceQuantities([
+        ["唯一确定", value(edge.strict_value)], ["估算分配", value(edge.estimated_value)],
+      ]), audits);
       inspector.append(element("h3", "成员反应"), members);
       return;
     }
@@ -705,14 +911,21 @@
     const focusId = selectedElementSpecies ?? scene.selection.focus_species;
     const focus = graph.nodes.find(node => node.id === focusId);
     if (focus) {
-      inspector.append(
-        element("h3", focus.label, { className: "edge-title" }),
-        evidenceQuantities([
-          ["筛前总流入", value(focus.total_in)],
-          ["筛前总流出", value(focus.total_out)],
-          ["严格分配流出", value(focus.strict_out)],
-        ]),
-      );
+      const branch = (incoming, total) => graph.edges
+        .filter(item => (incoming ? item.dst : item.src) === focus.id)
+        .map(item => ({ ...item, neighbor: incoming ? item.src : item.dst, share: total > 0 ? item.value / total : null }))
+        .sort((left, right) => right.value - left.value || left.neighbor.localeCompare(right.neighbor));
+      const incoming = branch(true, focus.total_in);
+      const outgoing = branch(false, focus.total_out);
+      const hidden = (rows, total) => Math.max(0, total - rows.reduce((sum, item) => sum + item.value, 0));
+      const summary = {
+        unit: graph.unit, incoming, outgoing, incoming_total: focus.total_in, outgoing_total: focus.total_out,
+        hidden_in: hidden(incoming, focus.total_in), hidden_out: hidden(outgoing, focus.total_out),
+      };
+      const columns = element("div", undefined, { className: "node-evidence-columns" });
+      columns.append(competitionColumn(summary, "incoming", "evidence"), competitionColumn(summary, "outgoing", "evidence"));
+      inspector.append(element("h3", focus.label, { className: "edge-title" }), columns);
+      return;
     }
     inspector.append(element("p", "点击流带查看成员反应。", { className: "empty" }));
   }
@@ -838,12 +1051,15 @@
     const inspector = byId("inspector");
     inspector.replaceChildren();
     const result = primary.result;
-    const flux = elementGraph(result);
+    const flux = scene.view_mode === "stage3d" && stageLayers[stageLayerSelection]?.graph || elementGraph(result);
     const showRop = !!flux && ropEvidence;
-    byId("evidence-tools").hidden = !flux;
+    byId("evidence-tools").hidden = !flux && !!offline;
+    byId("toggle-rop").hidden = !flux;
     byId("toggle-rop").setAttribute("aria-pressed", showRop);
     byId("toggle-rop").textContent = showRop ? "返回元素通量证据" : "查看自由基/物种 ROP 详情";
-    byId("rop-focus-field").hidden = !showRop || !!offline;
+    byId("rop-focus-field").hidden = (!!flux && !showRop) || !!offline;
+    byId("evidence-unallocated").hidden = !flux;
+    byId("edge-audit").replaceChildren();
     byId("rop-focus").value = scene.selection.focus_species ?? "";
     setEvidenceOpen(evidenceOpen);
     if (flux) {
@@ -863,7 +1079,7 @@
         element("div", composition || "元素组成未导入", { className: "species-meta" }));
       inspector.append(heading);
     } else {
-      inspector.append(element("p", "选择关注物种可查看生成与消耗贡献。", { className: "empty" }));
+      inspector.append(element("p", "点击物种可查看生成与消耗贡献。", { className: "empty" }));
     }
     reactionDetails(inspector, result);
     if (focus) inspector.append(focusSection("produce", focus, result), focusSection("consume", focus, result));
@@ -934,7 +1150,7 @@
   function sweepLabel(caseData) {
     const parameter = caseData.conditions?.[dataset.sweep_parameter];
     if (!parameter) return caseData.label;
-    if (parameter.basis === "fuel_mole" && parameter.unit === "1") return formatNumber(parameter.value * 100, 6) + "%";
+    if (["fuel_mole", "fuel_mass"].includes(parameter.basis) && parameter.unit === "1") return formatNumber(parameter.value * 100, 6) + "%";
     return formatNumber(parameter.value, 6) + (parameter.unit === "1" ? "" : " " + parameter.unit);
   }
 
@@ -944,7 +1160,8 @@
     byId("axis-name").textContent = "工况扫描（参数切换，非时间演化）";
     byId("coordinate").textContent = sweepLabel(caseData);
     const basis = caseData.conditions?.[dataset.sweep_parameter]?.basis;
-    byId("frame-count").textContent = `扫描点 ${current + 1} / ${group.length}${basis === "fuel_mole" ? " · 燃料摩尔基准" : ""}`;
+    const basisLabel = { fuel_mole: " · 燃料摩尔基准", fuel_mass: " · 燃料质量基准" }[basis] ?? "";
+    byId("frame-count").textContent = `扫描点 ${current + 1} / ${group.length}${basisLabel}`;
     const track = byId("scan-points");
     const focused = document.activeElement?.dataset.caseId;
     track.replaceChildren(...group.map(id => {
@@ -981,20 +1198,63 @@
     return !!elementGraph(primary?.result) && scene.analysis_mode !== "time_series";
   }
 
+  function cascadeAvailable() {
+    return !!elementGraph(primary?.result) && scene.analysis_mode === "representative" && scene.view !== "comparison"
+      && scene.view_mode !== "stage3d";
+  }
+
+  function cascadeEnabled() {
+    return cascadeAvailable() && scene.playback_mode === "cascade";
+  }
+
+  function cascadeLayers() {
+    return Number(byId("reaction-graph").querySelector("[data-cascade-badge]")?.dataset.cascadeLayers) || 1;
+  }
+
+  function setPlaybackMode(mode) {
+    if (!["flow", "cascade"].includes(mode)) throw new TypeError("未知播放方式。");
+    if (mode === "cascade" && !cascadeAvailable()) return;
+    scene.playback_mode = mode;
+    flowPhase = 0;
+    cascadeOrigin = undefined;
+    explicitPhase = false;
+    visualPaused = mode === "cascade";
+    paint();
+  }
+
+  function setStepLayer(layerIndex) {
+    if (!cascadeEnabled()) return;
+    const layers = cascadeLayers();
+    const step = .75 / layers;
+    const index = Math.max(0, Math.min(layers - 1, layerIndex));
+    visualPaused = true;
+    return setPhase(layerIndex === null ? .95 : (index + .36) * step);
+  }
+
+  function stepCascade(delta) {
+    const layer = Math.min(cascadeLayers() - 1, Math.floor(flowPhase / (.75 / cascadeLayers())));
+    return setStepLayer(layer + delta);
+  }
+
   function canAnimateFlow() {
     return byId("reaction-graph").getAttribute("data-graph") === "element"
-      && !explicitPhase && !visualPaused && !motionPreference.matches;
+      && !explicitPhase && !visualPaused && (cascadeEnabled() || !motionPreference.matches);
   }
 
   function writeFlowPhase(value) {
     flowPhase = ((value % 1) + 1) % 1;
-    updateFlowPhase(byId("reaction-graph"), flowPhase);
+    const graph = byId("reaction-graph");
+    if (cascadeEnabled()) updateCascadePhase(graph, flowPhase, cascadeLayers());
+    updateFlowPhase(graph, cascadeEnabled() ? (flowPhase * 3) % 1 : flowPhase);
   }
 
   function animateFlow(now) {
     visualTick = undefined;
     if (canAnimateFlow()) {
-      writeFlowPhase((now % CYCLE_DURATION_MS) / CYCLE_DURATION_MS);
+      if (cascadeEnabled()) {
+        cascadeOrigin ??= now - flowPhase * CASCADE_DURATION_MS;
+        writeFlowPhase(((now - cascadeOrigin) % CASCADE_DURATION_MS) / CASCADE_DURATION_MS);
+      } else writeFlowPhase((now % CYCLE_DURATION_MS) / CYCLE_DURATION_MS);
       visualTick = requestAnimationFrame(animateFlow);
     }
   }
@@ -1008,9 +1268,12 @@
     }
     if (visualOnlyPlayback()) {
       const hasFlow = !!byId("reaction-graph").querySelector("[data-flow-pulse]");
-      byId("play").disabled = motionPreference.matches || !hasFlow;
+      byId("play").disabled = cascadeEnabled() ? !hasFlow : motionPreference.matches || !hasFlow;
       updatePlayButton(animating && hasFlow, true);
     }
+    byId("playback-mode-field").hidden = !cascadeAvailable();
+    byId("playback-mode").value = cascadeEnabled() ? "cascade" : "flow";
+    byId("cascade-controls").hidden = !cascadeEnabled();
   }
 
   async function setPhase(value) {
@@ -1034,6 +1297,13 @@
   }
 
   function play() {
+    if (cascadeEnabled()) {
+      visualPaused = canAnimateFlow();
+      explicitPhase = false;
+      cascadeOrigin = undefined;
+      syncVisualClock();
+      return;
+    }
     if (visualOnlyPlayback()) {
       visualPaused = canAnimateFlow();
       explicitPhase = false;
@@ -1150,6 +1420,9 @@
       if (scene.view === "comparison") setComparison();
       scene.frame_index = desiredFrames(currentCase())[0] ?? 0;
     }
+    flowPhase = 0;
+    cascadeOrigin = undefined;
+    visualPaused = scene.playback_mode === "cascade";
     currentReaction = selectedElementEdge = selectedElementSpecies = undefined;
     ropEvidence = false;
     layout = undefined;
@@ -1213,6 +1486,147 @@
     setTimeout(() => URL.revokeObjectURL(url), 1000);
   }
 
+  function compositionInput(id) {
+    const composition = Object.create(null);
+    for (const part of byId(id).value.split(",")) {
+      const separator = part.lastIndexOf(":");
+      const name = part.slice(0, separator).trim();
+      const amount = part.slice(separator + 1).trim();
+      if (separator < 1 || !name || !amount || !Number.isFinite(Number(amount)) || Object.hasOwn(composition, name)) {
+        throw new Error("组成请使用互不重复的「物种:数量」，各项用逗号分隔。");
+      }
+      composition[name] = Number(amount);
+    }
+    return composition;
+  }
+
+  async function calculationPayload() {
+    const field = id => byId(id).value;
+    const number = id => {
+      const entered = field(id).trim();
+      if (!entered || !Number.isFinite(Number(entered))) throw new Error("请填写全部必填数值。");
+      return Number(entered);
+    };
+    const mode = field("calc-mixture-mode");
+    const mixture = mode === "direct"
+      ? { mode, direct_composition: compositionInput("calc-direct") }
+      : { mode, fuel: compositionInput("calc-fuel"), oxidizer: compositionInput("calc-oxidizer"),
+          equivalence_ratio: number("calc-phi"), fuel_basis: field("calc-basis") };
+    const parameter = field("calc-sweep");
+    const sweep = { parameter };
+    if (parameter !== "none") {
+      const values = field("calc-values").trim().split(/[,\s]+/).filter(Boolean).map(Number);
+      if (!values.length || !values.every(Number.isFinite)) throw new Error("请输入用逗号分隔的有效扫描点。");
+      sweep.values = values;
+      if (parameter === "second_fuel_fraction") sweep.second_fuel_species = field("calc-second-fuel").trim();
+    }
+    const payload = { spec: { mechanism: field("calc-mechanism").trim(), reactor: field("calc-reactor"), mixture, sweep,
+      temperature_k: number("calc-temperature"), pressure_pa: number("calc-pressure"),
+      residence_time_s: number("calc-residence"), volume_m3: number("calc-volume") } };
+    const mechanism = byId("calc-mechanism-file").files[0];
+    if (mechanism) {
+      payload.uploaded_mechanism = { name: mechanism.name, content: await mechanism.text() };
+      const thermo = byId("calc-thermo").files[0];
+      if (thermo && !/\.ya?ml$/i.test(mechanism.name)) {
+        payload.uploaded_mechanism.thermo = { name: thermo.name, content: await thermo.text() };
+      }
+    }
+    return payload;
+  }
+
+  function setCalculationError(message) {
+    const warning = byId("calc-error");
+    warning.hidden = !message;
+    warning.textContent = message;
+  }
+
+  function drawCalculationStatus(data) {
+    const list = byId("calculation-cases");
+    const entries = data.case_statuses ?? [];
+    list.hidden = !entries.length;
+    list.replaceChildren(...entries.map(entry => element("li", entry.converged
+      ? `${entry.label} · 已收敛` : `${entry.label} · 未收敛 · ${entry.error}`,
+    { className: entry.converged ? "" : "calculation-failed" })));
+  }
+
+  function bindCalculation() {
+    const dialog = byId("calculation-dialog");
+    const form = byId("calculation-form");
+    const open = byId("open-calculation");
+    const saveResult = byId("save-calculation-json");
+    open.hidden = saveResult.hidden = !!offline;
+    if (offline) return;
+    let revision = 0;
+    let debounce;
+    const previewCall = async () => (await request("api/cantera/preview", await calculationPayload())).json();
+    function previewSoon() {
+      const direct = byId("calc-mixture-mode").value === "direct";
+      for (const id of ["calc-fuel", "calc-oxidizer", "calc-basis", "calc-phi"]) byId(`${id}-field`).hidden = direct;
+      byId("calc-direct-field").hidden = !direct;
+      const sweep = byId("calc-sweep").value;
+      byId("calc-values-field").hidden = sweep === "none";
+      byId("calc-second-fuel-field").hidden = sweep !== "second_fuel_fraction";
+      const uploaded = byId("calc-mechanism-file").files[0];
+      byId("calc-thermo-field").hidden = !uploaded || /\.ya?ml$/i.test(uploaded.name);
+      clearTimeout(debounce);
+      const serial = ++revision;
+      debounce = setTimeout(async () => {
+        try {
+          const result = await previewCall();
+          if (serial !== revision || !dialog.open) return;
+          byId("calc-preview").replaceChildren(element("p", result.inlet_summary), element("p", Object.entries(result.inlet_mole_fractions)
+            .map(([name, value]) => `${name} ${percent(value)}`).join(" · ")));
+          setCalculationError("");
+        } catch (error) {
+          if (serial === revision && dialog.open) {
+            byId("calc-preview").replaceChildren();
+            setCalculationError(error.message);
+          }
+        }
+      }, 220);
+    }
+    open.addEventListener("click", () => { dialog.showModal(); previewSoon(); });
+    byId("close-calculation").addEventListener("click", () => dialog.close());
+    form.addEventListener("input", previewSoon);
+    form.addEventListener("change", previewSoon);
+    form.addEventListener("submit", async event => {
+      event.preventDefault();
+      clearTimeout(debounce);
+      revision++;
+      const submit = event.submitter;
+      submit.disabled = true;
+      setCalculationError("");
+      note("Cantera 正在求解。", true);
+      try {
+        const result = await (await request("api/cantera/solve", await calculationPayload())).json();
+        stop();
+        sourceChoice = "current";
+        mountDataset({ ...result.dataset, case_statuses: result.case_statuses, calculation_yaml: result.calculation_yaml }, result.default_scene);
+        await refresh();
+        dialog.close();
+        const failures = result.case_statuses.filter(item => !item.converged).length;
+        note(failures ? `已载入收敛工况。另有 ${failures} 个工况未收敛。` : "Cantera 工况已载入。");
+      } catch (error) {
+        note("");
+        setCalculationError(error.message);
+      } finally { submit.disabled = false; }
+    });
+    const saveYaml = content => download(new Blob([content], { type: "application/yaml;charset=utf-8" }), "cases.yaml");
+    byId("save-calculation-yaml").addEventListener("click", async () => {
+      try { saveYaml((await previewCall()).calculation_yaml); }
+      catch (error) { setCalculationError(error.message); }
+    });
+    byId("save-current-calculation-yaml").addEventListener("click", () => {
+      if (currentCalculationYaml) saveYaml(currentCalculationYaml);
+    });
+    saveResult.addEventListener("click", async () => {
+      try {
+        const response = await request("api/export/dataset", { dataset_fingerprint: dataset.fingerprint });
+        download(await response.blob(), "reaction-map-dataset.json");
+      } catch (error) { note(error.message, true); }
+    });
+  }
+
   async function exportScene(button) {
     const format = button.dataset.export;
     button.disabled = true;
@@ -1221,6 +1635,7 @@
     try {
       const path = format === "html" ? "api/export/html" : "api/export/media";
       const payload = { scene, format };
+      if (format === "gif" && cascadeEnabled()) payload.duration_s = 6;
       const response = await request(path, payload);
       download(await response.blob(), `reaction-map.${format}`);
       note(`${format.toUpperCase()} 已生成。`);
@@ -1262,10 +1677,82 @@
   }
 
   function bindControls() {
+    byId("view-mode").addEventListener("change", event => {
+      scene.view_mode = event.target.value;
+      stageCamera = undefined;
+      refresh();
+    });
+    byId("stage-depth").addEventListener("change", event => {
+      const mode = event.target.value;
+      scene.stage = { ...stageSettings(), depth_mode: mode, yaw: mode === "branch" ? -22 : -40, pitch: mode === "branch" ? 18 : 12 };
+      stageCamera = undefined;
+      refresh();
+    });
+    byId("stage-element").addEventListener("change", event => {
+      scene.stage = { ...stageSettings(), second_element: event.target.value };
+      refresh();
+    });
+    byId("stage-sway").addEventListener("change", event => {
+      scene.stage = { ...stageSettings(), sway: event.target.checked };
+    });
+    for (const button of document.querySelectorAll("[data-stage-camera]")) {
+      const [yaw, pitch] = button.dataset.stageCamera.split(",").map(Number);
+      button.addEventListener("click", () => setCamera(yaw, pitch, { save: true }));
+    }
+    const surface = byId("reaction-graph");
+    let drag, suppressClick = false;
+    surface.addEventListener("pointerdown", event => {
+      if (scene.view_mode !== "stage3d" || !elementGraph(primary?.result) || event.button !== 0) return;
+      suppressClick = false;
+      drag = { id: event.pointerId, x: event.clientX, y: event.clientY, ...stageSettings() };
+    });
+    surface.addEventListener("pointermove", event => {
+      if (drag?.id !== event.pointerId) return;
+      const dx = event.clientX - drag.x, dy = event.clientY - drag.y;
+      if (!suppressClick && Math.hypot(dx, dy) < 5) return;
+      suppressClick = true;
+      surface.setPointerCapture(event.pointerId);
+      setCamera(drag.yaw + .20 * dx, drag.pitch + .16 * dy, { save: true });
+    });
+    const endDrag = () => { drag = undefined; };
+    surface.addEventListener("pointerup", endDrag);
+    surface.addEventListener("pointercancel", () => { endDrag(); suppressClick = false; });
+    surface.addEventListener("click", event => {
+      if (!suppressClick) return;
+      suppressClick = false;
+      event.stopPropagation();
+    }, true);
+    surface.addEventListener("dblclick", () => {
+      if (scene.view_mode !== "stage3d") return;
+      const original = stageSettings().depth_mode === "branch";
+      setCamera(original ? -22 : -40, original ? 18 : 12, { save: true });
+    });
+    byId("playback-mode").addEventListener("change", event => setPlaybackMode(event.target.value));
+    byId("cascade-first").addEventListener("click", () => setStepLayer(0));
+    byId("cascade-prev").addEventListener("click", () => stepCascade(-1));
+    byId("cascade-next").addEventListener("click", () => stepCascade(1));
+    byId("cascade-all").addEventListener("click", () => setStepLayer(null));
+    document.addEventListener("keydown", event => {
+      if (!cascadeEnabled() || event.altKey || event.ctrlKey || event.metaKey || event.shiftKey
+        || event.target.closest("input, select, textarea, [contenteditable], dialog[open]")) return;
+      if (event.key === "ArrowLeft" || event.key === "ArrowRight") {
+        event.preventDefault();
+        stepCascade(event.key === "ArrowLeft" ? -1 : 1);
+      } else if (event.code === "Space" && !event.target.closest('#reaction-graph [role="button"]')) {
+        event.preventDefault();
+        play();
+      }
+    });
+    bindCalculation();
     byId("evidence-toggle").addEventListener("click", () => setEvidenceOpen(!evidenceOpen));
     byId("toggle-rop").addEventListener("click", () => {
       ropEvidence = !ropEvidence;
       currentReaction = undefined;
+      if (ropEvidence && selectedElementSpecies && !offline && scene.selection.focus_species !== selectedElementSpecies) {
+        scene.selection.focus_species = selectedElementSpecies;
+        refresh();
+        return;
+      }
       paintEvidence();
     });
     byId("rop-focus").addEventListener("change", event => {
@@ -1289,8 +1776,8 @@
       const [file] = event.target.files;
       if (!file) return;
       try {
-        const document = JSON.parse(await file.text());
-        await openDataset("api/import/json", { dataset: document }, "current");
+        // Preserve the original JSON numbers used to calculate the dataset fingerprint.
+        await openDataset("api/import/json", file, "current");
       } catch (error) {
         note(`无法读取 JSON：${error.message}`, true);
       } finally {
@@ -1323,9 +1810,8 @@
       ropEvidence = false;
       refresh();
     });
-    byId("strict-only").addEventListener("change", event => {
-      scene.show_estimated_edges = !event.target.checked;
-      selectedElementEdge = undefined;
+    byId("pinned-species").addEventListener("change", event => {
+      scene.selection.pinned_species = [...event.target.selectedOptions].map(option => option.value);
       refresh();
     });
     byId("case").addEventListener("change", event => setCase(event.target.value));
@@ -1349,10 +1835,6 @@
           scene.selection[key] = Number(input.value) / denominator;
         } else {
           scene.selection[key] = input.value || null;
-          if (key === "focus_species") {
-            selectedElementEdge = undefined;
-            selectedElementSpecies = undefined;
-          }
           if (key === "start_species") {
             const additional = (scene.selection.source_species ?? []).slice(1)
               .filter(id => id !== scene.selection.start_species);
@@ -1368,7 +1850,16 @@
       byId(id).addEventListener("change", event => { scene[key] = event.target.value; layout = undefined; refresh(); });
     }
     byId("percentages").addEventListener("change", event => { scene.show_percentages = event.target.checked; paint(); });
-    byId("theme").addEventListener("change", event => { scene.theme = event.target.value; syncControls(); paint(); });
+    byId("theme").addEventListener("change", event => {
+      scene.theme = event.target.value;
+      scene.background = scene.theme === "light" ? "paper" : "flame";
+      syncControls();
+      paint();
+    });
+    byId("background").addEventListener("change", event => {
+      scene.background = event.target.value;
+      paint();
+    });
     byId("scale").addEventListener("change", event => { scene.scale.mode = event.target.value; paint(); });
     byId("scale-maximum").addEventListener("change", event => {
       const input = event.target;
@@ -1463,16 +1954,23 @@
     species = new Map(dataset.mechanism.species.map((item, index) => [item.id, { ...item, index }]));
     reactions = new Map(dataset.mechanism.reactions.map(item => [item.id, item]));
     scene = saved ? { ...defaultScene(), ...saved } : defaultScene();
+    stageCamera = stageTransition = undefined;
+    cancelAnimationFrame(stageAnimation);
     primary = comparison = currentReaction = selectedElementEdge = activeStoryId = layout = undefined;
     selectedElementSpecies = undefined;
     activeBridge = undefined;
     ropEvidence = false;
     setEvidenceOpen(false);
     flowPhase = 0;
-    explicitPhase = visualPaused = false;
+    cascadeOrigin = undefined;
+    explicitPhase = false;
+    visualPaused = scene.playback_mode === "cascade";
     byId("mechanism").replaceChildren("机理", element("strong", dataset.mechanism.name));
     byId("dataset-source").querySelector('[value="current"]').textContent = dataset.source.name;
     byId("source").textContent = dataset.source.name;
+    currentCalculationYaml = data.calculation_yaml;
+    byId("save-current-calculation-yaml").hidden = !!offline || !currentCalculationYaml;
+    drawCalculationStatus(data);
     fillSelectors();
   }
 
@@ -1483,7 +1981,7 @@
   }
 
   window.RN_PRE_WORKBENCH = {
-    setFrame, setCase, setStory, setPhase,
+    setFrame, setCase, setStory, setPhase, setPlaybackMode, setStepLayer, setCamera,
     whenReady: () => ready.then(() => pending),
     getScene: () => JSON.parse(JSON.stringify(scene)),
     getSvg: () => byId("reaction-graph"),

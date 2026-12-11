@@ -68,9 +68,14 @@ def test_browser_comparison_scene_restore_and_offline_story(workbench_url, tmp_p
     assert.ok(await page.locator('#comparison-table tbody tr').count() > 0);
     assert.equal(/Infinity|NaN/.test(await page.locator('#comparison-table').innerText()), false);
 
-    await page.locator('#strict-only').check();
+    const legacyStrictScene = { ...await state(), show_estimated_edges: false };
+    await page.locator('#scene-file').setInputFiles({
+      name: 'legacy-strict-scene.json', mimeType: 'application/json',
+      buffer: Buffer.from(JSON.stringify(legacyStrictScene)),
+    });
+    await page.waitForFunction(() => window.RN_PRE_WORKBENCH.getScene().show_estimated_edges === false);
     await ready();
-    await page.locator('.display-options').filter({ hasText: '区间与显示' }).locator('summary').click();
+    await page.locator('#display-options summary').click();
     await page.locator('#theme').selectOption('light');
     await page.locator('#percentages').uncheck();
     await page.locator('#reaction-graph [data-node-id="CH4"]').first().press('Shift+ArrowDown');

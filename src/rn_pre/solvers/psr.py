@@ -1,10 +1,10 @@
-"""Fixed-volume isothermal Cantera PSR with explicitly checked source terms."""
+"""Fixed-volume Cantera PSR with explicitly checked source terms."""
 
 from dataclasses import asdict, dataclass, replace
 from hashlib import sha256
 from math import isfinite
 from pathlib import Path
-from typing import Mapping, Sequence
+from typing import Literal, Mapping, Sequence
 
 import cantera as ct
 import numpy as np
@@ -195,9 +195,13 @@ def _sample_times(config: PSRConfig) -> NDArray[np.float64]:
     return np.concatenate(([0.0], early, late[1:]))
 
 
-def solve_psr(config: PSRConfig | None = None) -> Dataset:
+def solve_psr(
+    config: PSRConfig | None = None, *, energy_mode: Literal["isothermal", "adiabatic"] = "isothermal",
+) -> Dataset:
     """Return independent physical startup and single-state steady cases."""
     config = PSRConfig() if config is None else config
+    if energy_mode not in {"isothermal", "adiabatic"}:
+        raise ValueError("energy_mode must be isothermal or adiabatic")
     path = _mechanism_path(config.mechanism)
     try:
         gas = ct.Solution(str(path))
@@ -210,10 +214,17 @@ def solve_psr(config: PSRConfig | None = None) -> Dataset:
     inlet = ct.Reservoir(gas, clone=True)
     exhaust = ct.Reservoir(gas, clone=True)
     inlet_state = _snapshot(gas)
+    inlet_enthalpy = gas.enthalpy_mass
 
     if config.initial_composition is not None:
         gas.TPX = config.temperature_k, config.pressure_pa, _mole_fractions(gas, config.initial_composition)
-    reactor = ct.IdealGasReactor(gas, clone=True, energy="off", volume=config.volume_m3)
+    adiabatic = energy_mode == "adiabatic"
+    if adiabatic:
+        try:
+            gas.equilibrate("HP")
+        except ct.CanteraError as error:
+            raise PSRSolveError(f"Cantera could not initialize the adiabatic PSR at HP equilibrium: {error}") from error
+    reactor = ct.IdealGasReactor(gas, clone=True, energy="on" if adiabatic else "off", volume=config.volume_m3)
     inflow = ct.MassFlowController(inlet, reactor, mdot=lambda _t: reactor.mass / config.residence_time_s)
     outflow = ct.PressureController(reactor, exhaust, primary=inflow, K=config.pressure_controller_kg_s_pa)
     network = ct.ReactorNet([reactor])
@@ -231,10 +242,6 @@ def solve_psr(config: PSRConfig | None = None) -> Dataset:
         raise PSRSolveError(f"Cantera PSR did not converge: {error}") from error
     steady = _snapshot(reactor.phase)
 
-    temperature = _check_close(
-        [frame.temperature for frame in (*startup, steady)], config.temperature_k, 1e-8, 1e-10, "Temperature",
-    )
-
     pressure = _check_close(steady.pressure, config.pressure_pa, 1e-4, 1e-8, "Steady pressure")
     mdot_in = inflow.mass_flow_rate
     mdot_out = outflow.mass_flow_rate
@@ -243,21 +250,36 @@ def solve_psr(config: PSRConfig | None = None) -> Dataset:
     dilution_term = (mdot_in / reactor.mass) * (inlet_state.mass_fractions - steady.mass_fractions)
     species_balance = _check_close(chemical_term, -dilution_term, 1e-8, 1e-7, "Steady open-system species balance")
     residence_time = _check_close(reactor.mass / mdot_in, config.residence_time_s, 1e-12, 1e-10, "Residence time")
+    energy_check = {}
+    configuration = {**asdict(config), "mechanism": str(config.mechanism)}
+    if adiabatic:
+        configuration["energy_mode"] = energy_mode
+        energy = _check_close(mdot_in * inlet_enthalpy, mdot_out * reactor.phase.enthalpy_mass,
+                              1e-5, 1e-8, "Steady adiabatic enthalpy balance")
+        energy_check["energy_balance"] = {"unit": "W", **energy}
+    else:
+        temperature = _check_close([frame.temperature for frame in (*startup, steady)], config.temperature_k,
+                                   1e-8, 1e-10, "Temperature")
+        energy_check["temperature_check"] = {"unit": "K", **temperature}
+    model = "绝热" if adiabatic else "等温"
+    continuation = "物理时间正向积分至启动末帧，再于固定参数下直接求稳态"
+    if adiabatic:
+        continuation = "以入口组成的等焓等压平衡态作初始种子，" + continuation
 
     startup_case = _case(
-        "psr-startup", "等温 PSR · 实际启动",
+        "psr-startup", f"{model} PSR · 实际启动",
         Axis(kind="time", unit="s", values=times, label="启动时间"),
         startup,
         {"mode": "physical_startup", "integration_rtol": network.rtol, "integration_atol": network.atol},
     )
     steady_case = _case(
-        "psr-steady", "等温 PSR · 稳态",
+        "psr-steady", f"{model} PSR · 稳态",
         Axis(kind="parameter", unit="s", values=[config.residence_time_s], label="停留时间（单一工况）"),
         [steady],
         {
             "mode": "single_steady_state",
             "converged": True,
-            "continuation": "物理时间正向积分至启动末帧，再于固定参数下直接求稳态",
+            "continuation": continuation,
             "steady_seed_time_s": float(times[-1]),
             "inlet_mass_flow_kg_s": mdot_in,
             "outlet_mass_flow_kg_s": mdot_out,
@@ -265,23 +287,24 @@ def solve_psr(config: PSRConfig | None = None) -> Dataset:
             "pressure": {"unit": "Pa", **pressure},
             "mass_balance": {"unit": "kg/s", **mass},
             "open_species_balance": {"unit": "s⁻¹", **species_balance},
+            **(energy_check if adiabatic else {}),
         },
     )
     initial = startup[0]
     return Dataset(
-        source=Source(kind="cantera_psr", name="等温 PSR 教学演示", metadata={"cantera_version": ct.__version__}),
+        source=Source(kind="cantera_psr", name=f"{model} PSR 教学演示", metadata={"cantera_version": ct.__version__}),
         mechanism=mechanism,
         cases=(startup_case, steady_case),
         metadata={
             "preset_purpose": "教学演示，可编辑预设",
-            "configuration": {**asdict(config), "mechanism": str(config.mechanism)},
+            "configuration": configuration,
             "inlet_mole_fractions": inlet_state.mole_fractions.tolist(),
             "initial_mole_fractions": initial.mole_fractions.tolist(),
             "initial_temperature_k": initial.temperature,
             "initial_pressure_pa": initial.pressure,
             "pressure_control": "固定容积，出口压力调节，启动阶段可出现压力偏差",
             "startup_max_pressure_deviation_pa": max(abs(frame.pressure - config.pressure_pa) for frame in startup),
-            "temperature_check": {"unit": "K", **temperature},
+            **energy_check,
             "chemical_source_closure": _source_balance(mechanism, [*startup, steady]),
         },
     )

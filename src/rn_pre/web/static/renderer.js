@@ -8,19 +8,37 @@
     dark: { background: "#0d1a28", grid: "#45596b", panel: "#112030", line: "#72869a", text: "#f0eee6", muted: "#a9bac9", produce: "#61d8c0", consume: "#f2bb72" },
     light: { background: "#f8fafc", grid: "#a0b4c6", panel: "#fff", line: "#637f98", text: "#182937", muted: "#40576b", produce: "#007262", consume: "#995208" },
   };
-  const flowColors = {
-    dark: {
-      bg: "#0b1623", grid: "#273b4f", panel: "#132436", line: "#5b758e", text: "#f2f4f8", muted: "#9db2c6",
-      flowBase: "#2dd4bf", flowPulse: "#a7ffeb", estimated: "#fbbf24",
-      fuelRing: "#38bdf8", productRing: "#34d399", focusRing: "#f472b6", badgeBg: "#102a42",
-    },
-    light: {
-      bg: "#f8fafc", grid: "#cbd5e1", panel: "#ffffff", line: "#64748b", text: "#0f172a", muted: "#475569",
-      flowBase: "#0d9488", flowPulse: "#042f2e", estimated: "#d97706",
-      fuelRing: "#0284c7", productRing: "#059669", focusRing: "#db2777", badgeBg: "#e2e8f0",
-    },
+  const backgroundThemes = {
+    flame: { bg: "#07080d", outline: "#0a0808", grid: "#2c2228", text: "#fff4ea", muted: "#d8c6b8", primary: "#e0f2fe", glow: "#38bdf8" },
+    ember: { bg: "#0a0705", outline: "#0a0705", grid: "#2b1c14", text: "#fff3e6", muted: "#d8c2ae", primary: "#e0f2fe", glow: "#38bdf8" },
+    night: { bg: "#050b14", outline: "#050b14", grid: "#20334a", text: "#f1f7ff", muted: "#b8c9de", primary: "#e0f2fe", glow: "#38bdf8" },
+    paper: { bg: "#fffaf4", outline: "#fffaf4", grid: "#eddccc", text: "#1f140d", muted: "#5b4a3e", primary: "#7c2d12", glow: "#0284c7", light: true },
   };
-  const FLOW_PERIOD = 36;
+  const families = {
+    fuel: ["#60a5fa", "#bfdbfe", "#1e3a8a", "燃料"],
+    end: ["#fbbf24", "#fde68a", "#78350f", "终端产物"],
+    oxy: ["#a78bfa", "#ddd6fe", "#4c1d95", "含氧中间体"],
+    multi: ["#f472b6", "#fbcfe8", "#831843", "多原子支路"],
+    c1: ["#22d3ee", "#a5f3fc", "#155e75", "一般中间体"],
+  };
+
+  function formatFormula(label) {
+    return label.replace(/\d/g, value => "₀₁₂₃₄₅₆₇₈₉"[Number(value)]);
+  }
+
+  function speciesFamily(node, graph, scene) {
+    if (!node) return "c1";
+    const selection = scene.selection ?? scene;
+    const sources = selection.source_species?.length ? selection.source_species : [selection.start_species];
+    if (sources.includes(node.id)) return "fuel";
+    if (node.id === selection.end_species || node.total_out === 0) return "end";
+    if (node.composition?.O > 0 && node.composition?.[graph.element] > 0) return "oxy";
+    return node.composition?.[graph.element] >= 2 ? "multi" : "c1";
+  }
+
+  function throughput(node) {
+    return Math.max(node.total_in || 0, node.total_out || 0);
+  }
 
   function svgElement(tag, attrs = {}, content) {
     const element = document.createElementNS(NS, tag);
@@ -120,120 +138,274 @@
     for (const node of extra) layout.species.set(node.id, next.get(node.id));
   }
 
-  function nodeSize(label) {
-    return { width: Math.max(60, Math.min(205, 15 * [...label].length + 25)), height: 36 };
+  function nodeSize(label, radius = 20) {
+    return { width: Math.max(radius * 2 + 8, [...formatFormula(label)].length * 8 + 8), height: radius * 2 + 22 };
   }
 
   function compareIds(left, right) {
     return left < right ? -1 : left > right ? 1 : 0;
   }
 
+  function segmentHitsBox(a, b, box, margin = 0) {
+    let start = 0;
+    let end = 1;
+    for (const [axis, size] of [["x", "width"], ["y", "height"]]) {
+      const delta = b[axis] - a[axis];
+      const bound = box[size] / 2 + margin;
+      const near = box[axis] - bound - a[axis];
+      const far = box[axis] + bound - a[axis];
+      if (!delta) {
+        if (near > 0 || far < 0) return false;
+        continue;
+      }
+      start = Math.max(start, Math.min(near / delta, far / delta));
+      end = Math.min(end, Math.max(near / delta, far / delta));
+      if (end < start) return false;
+    }
+    return true;
+  }
+
+  function avoidNodes(start, end, obstacles) {
+    const clear = (a, b) => obstacles.every(box => !segmentHitsBox(a, b, box, 5));
+    if (clear(start, end)) return [start, end];
+    const corners = obstacles.flatMap(box => [-1, 1].flatMap(x => [-1, 1].map(y => ({
+      x: box.x + x * (box.width / 2 + 8), y: box.y + y * (box.height / 2 + 8),
+    }))));
+    const points = [start, end, ...corners.filter(point => clear(point, point))];
+    const costs = points.map((_, index) => index ? Infinity : 0);
+    const visited = new Set();
+    const previous = new Map();
+    while (visited.size < points.length) {
+      const best = costs.reduce((choice, cost, index) => !visited.has(index) && cost < (costs[choice] ?? Infinity) ? index : choice, -1);
+      if (best < 0 || best === 1) break;
+      visited.add(best);
+      const from = points[best];
+      for (const [index, to] of points.entries()) {
+        if (visited.has(index)) continue;
+        const cost = costs[best] + Math.hypot(to.x - from.x, to.y - from.y);
+        if (cost < costs[index] && clear(from, to)) {
+          costs[index] = cost;
+          previous.set(index, best);
+        }
+      }
+    }
+    if (!previous.has(1)) return [start, end];
+    const route = [end];
+    for (let index = previous.get(1); index !== undefined; index = previous.get(index)) route.push(points[index]);
+    return route.reverse();
+  }
+
+  function measureRoutes(positions, routes) {
+    const metrics = { nodeOverlaps: 0, edgeNodeCrossings: 0, edgeCrossings: 0 };
+    const boxes = [...positions];
+    let length = 0;
+    const segments = [];
+    for (const [i, [, a]] of boxes.entries()) {
+      for (const [, b] of boxes.slice(i + 1)) {
+        if (Math.abs(a.x - b.x) < (a.width + b.width) / 2 && Math.abs(a.y - b.y) < (a.height + b.height) / 2) metrics.nodeOverlaps++;
+      }
+    }
+    const side = (a, b, point) => (b.x - a.x) * (point.y - a.y) - (b.y - a.y) * (point.x - a.x);
+    for (const { src, dst, points } of routes) {
+      const hits = new Set();
+      for (let i = 1; i < points.length; i++) {
+        const a = points[i - 1], b = points[i];
+        for (const [id, box] of boxes) {
+          if (id !== src && id !== dst && segmentHitsBox(a, b, box)) hits.add(id);
+        }
+        for (const [c, d, start, end] of segments) {
+          if (src === start || src === end || dst === start || dst === end) continue;
+          if (side(a, b, c) * side(a, b, d) < 0 && side(c, d, a) * side(c, d, b) < 0) metrics.edgeCrossings++;
+        }
+        segments.push([a, b, src, dst]);
+        length += Math.hypot(b.x - a.x, b.y - a.y);
+      }
+      metrics.edgeNodeCrossings += hits.size;
+    }
+    return { metrics, score: [...Object.values(metrics), length] };
+  }
+
   function computeLayeredLayout(graphs, scene) {
     const nodes = new Map();
-    const maximumOut = new Map();
-    for (const { nodes: graphNodes } of graphs) {
-      for (const node of graphNodes) {
-        nodes.set(node.id, node);
-        maximumOut.set(node.id, Math.max(maximumOut.get(node.id) ?? 0, node.total_out ?? 0));
+    const weightedEdges = new Map();
+    const key = (src, dst) => src + "->" + dst;
+    const byId = (a, b) => compareIds(a.id, b.id);
+    for (const graph of graphs) {
+      for (const node of graph.nodes) nodes.set(node.id, node);
+      for (const { src, dst, value } of graph.edges) {
+        if (src === dst || !(value > 0)) continue;
+        const id = key(src, dst);
+        if (!weightedEdges.has(id)) weightedEdges.set(id, { id, src, dst, values: [] });
+        weightedEdges.get(id).values.push(value);
       }
     }
-    if (!nodes.size) return { positions: new Map(), layers: 0 };
-
-    const outgoing = new Map(Array.from(nodes.keys(), id => [id, new Map()]));
-    for (const { edges } of graphs) {
-      for (const edge of edges) {
-        if (edge.src === edge.dst || !outgoing.has(edge.src) || !outgoing.has(edge.dst) || !(edge.value > 0)) continue;
-        const targets = outgoing.get(edge.src);
-        targets.set(edge.dst, (targets.get(edge.dst) ?? 0) + edge.value);
-      }
-    }
-    const skeleton = new Map(Array.from(nodes.keys(), id => [id, []]));
-    const incoming = new Map(Array.from(nodes.keys(), id => [id, 0]));
-    for (const [src, targets] of outgoing) {
-      for (const [dst, value] of targets) {
-        const reverse = outgoing.get(dst).get(src) ?? 0;
-        if (value < reverse || (value === reverse && compareIds(src, dst) > 0)) continue;
-        skeleton.get(src).push(dst);
-        incoming.set(dst, incoming.get(dst) + 1);
-      }
-    }
-
+    if (!nodes.size) return { positions: new Map(), edgeRoutes: new Map(), layers: 0, metrics: measureRoutes(new Map(), []).metrics };
+    const ids = [...nodes.keys()].sort(compareIds);
+    const edges = [...weightedEdges.values()].filter(edge => nodes.has(edge.src) && nodes.has(edge.dst)).map(edge => ({
+      ...edge, weight: edge.values.sort((a, b) => a - b).reduce((sum, value) => sum + value, 0),
+    })).sort((a, b) => b.weight - a.weight || byId(a, b));
     const selection = scene.selection ?? scene;
-    const requested = selection.source_species?.length
-      ? selection.source_species : [selection.start_species];
-    const queue = [...new Set(requested)].filter(id => nodes.has(id));
-    if (!queue.length) {
-      let root;
-      for (const [id, degree] of incoming) {
-        if (root === undefined || degree < incoming.get(root) || (degree === incoming.get(root) && compareIds(id, root) < 0)) root = id;
+    const roots = new Set((selection.source_species?.length ? selection.source_species : [selection.start_species]).filter(id => nodes.has(id)));
+    const main = graphs.map(graph => graph.primary_path?.nodes ?? []).filter(path => path.length)
+      .sort((a, b) => compareIds(a.join(" "), b.join(" ")))[0] ?? [];
+    const primary = new Set(main.slice(1).map((dst, i) => key(main[i], dst)));
+    const dag = new Map(ids.map(id => [id, []]));
+    const indegree = new Map(ids.map(id => [id, 0]));
+    const hasRoute = (start, end) => {
+      const pending = [start], visited = new Set(pending);
+      for (const id of pending) {
+        if (id === end) return true;
+        for (const next of dag.get(id)) if (!visited.has(next)) {
+          visited.add(next);
+          pending.push(next);
+        }
       }
-      queue.push(root);
+      return false;
+    };
+    const forward = new Set();
+    // Prefer primary links, then admit stronger directions only when they preserve a DAG.
+    for (const edge of [...edges].sort((a, b) => Number(primary.has(b.id)) - Number(primary.has(a.id)))) {
+      if (roots.has(edge.dst) || hasRoute(edge.dst, edge.src)) continue;
+      forward.add(edge.id);
+      dag.get(edge.src).push(edge.dst);
+      indegree.set(edge.dst, indegree.get(edge.dst) + 1);
     }
-    const layerOf = new Map(queue.map(id => [id, 0]));
-    let lastLayer = 0;
-    for (let index = 0; index < queue.length; index += 1) {
-      const id = queue[index];
-      const nextLayer = layerOf.get(id) + 1;
-      for (const target of skeleton.get(id)) {
-        if (layerOf.has(target)) continue;
-        layerOf.set(target, nextLayer);
-        lastLayer = nextLayer;
-        queue.push(target);
+    const layerOf = new Map(ids.map(id => [id, 0]));
+    const topological = ids.filter(id => !indegree.get(id));
+    for (const id of topological) {
+      for (const dst of dag.get(id)) {
+        layerOf.set(dst, Math.max(layerOf.get(dst), layerOf.get(id) + 1));
+        indegree.set(dst, indegree.get(dst) - 1);
+        if (!indegree.get(dst)) topological.push(dst);
       }
     }
-    if (layerOf.size < nodes.size) {
-      lastLayer += 1;
-      for (const id of nodes.keys()) {
-        if (!layerOf.has(id)) layerOf.set(id, lastLayer);
-      }
+    const lastLayer = Math.max(...layerOf.values());
+    if (layerOf.has(selection.end_species) && !dag.get(selection.end_species).length && !roots.has(selection.end_species)) {
+      layerOf.set(selection.end_species, lastLayer);
     }
-
-    const locks = scene.layout ?? {};
-    const end = selection.end_species;
-    if (layerOf.get(end) > 0 && !locks[end]?.locked) layerOf.set(end, lastLayer);
     const columns = Array.from({ length: lastLayer + 1 }, () => []);
-    for (const [id, layer] of layerOf) columns[layer].push(nodes.get(id));
-    const positions = new Map();
-    for (const [layer, column] of columns.entries()) {
-      column.sort((a, b) => (b.composition?.C ?? 0) - (a.composition?.C ?? 0)
-        || (b.composition?.H ?? 0) - (a.composition?.H ?? 0)
-        || maximumOut.get(b.id) - maximumOut.get(a.id)
-        || compareIds(a.id, b.id));
-      const x = lastLayer === 0 ? WIDTH / 2 : 105 + (WIDTH - 210) * layer / lastLayer;
-      for (const [index, node] of column.entries()) {
-        const y = column.length === 1 ? HEIGHT / 2 : 115 + (HEIGHT - 230) * index / (column.length - 1);
-        const locked = locks[node.id]?.locked ? locks[node.id] : null;
-        positions.set(node.id, {
-          x: locked?.x ?? x, y: locked?.y ?? y, layer, ...nodeSize(node.label || node.id),
-        });
+    for (const id of ids) columns[layerOf.get(id)].push(id);
+    const chains = new Map();
+    const neighbors = new Map(ids.map(id => [id, { above: [], below: [] }]));
+    for (const { id, src, dst, weight } of edges) {
+      if (!forward.has(id)) continue;
+      const chain = [src];
+      for (let layer = layerOf.get(src) + 1; layer < layerOf.get(dst); layer++) {
+        const dummy = "dummy:" + id + ":" + layer;
+        columns[layer].push(dummy);
+        neighbors.set(dummy, { above: [], below: [] });
+        chain.push(dummy);
+      }
+      chain.push(dst);
+      chains.set(id, chain);
+      for (let i = 1; i < chain.length; i++) {
+        neighbors.get(chain[i]).above.push([chain[i - 1], weight]);
+        neighbors.get(chain[i - 1]).below.push([chain[i], weight]);
       }
     }
-    return { positions, layers: columns.length };
+    const spine = new Set([...main, ...[...primary].flatMap(id => chains.get(id) ?? [])]);
+    const center = HEIGHT / 2;
+    function candidate(kind) {
+      const groups = columns.map(column => kind === 2 ? [...column].reverse() : [...column]);
+      const ranks = new Map();
+      const rank = column => column.forEach((id, i) => ranks.set(id, (i + .5) / column.length));
+      groups.forEach(rank);
+      const barycenter = (id, direction) => {
+        const items = neighbors.get(id)[direction];
+        const weight = items.reduce((sum, [, value]) => sum + value, 0);
+        return weight ? items.reduce((sum, [neighbor, value]) => sum + ranks.get(neighbor) * value, 0) / weight : ranks.get(id);
+      };
+      for (let pass = 0; pass < 4; pass++) {
+        for (const direction of ["above", "below"]) {
+          const order = direction === "above" ? groups : [...groups].reverse();
+          for (const column of order) {
+            const anchor = id => kind === 1 && spine.has(id) ? .5 : barycenter(id, direction);
+            column.sort((a, b) => anchor(a) - anchor(b) || ranks.get(a) - ranks.get(b));
+            rank(column);
+          }
+        }
+        for (const column of groups) {
+          const crossingOrder = (a, b) => ["above", "below"].reduce((sum, direction) => sum
+            + neighbors.get(a)[direction].reduce((pairs, [left]) => pairs
+              + neighbors.get(b)[direction].reduce((count, [right]) => count + Math.sign(ranks.get(left) - ranks.get(right)), 0), 0), 0);
+          for (let i = 1; i < column.length; i++) {
+            if (crossingOrder(column[i - 1], column[i]) > 0) [column[i - 1], column[i]] = [column[i], column[i - 1]];
+          }
+          rank(column);
+        }
+      }
+      const positions = new Map();
+      const points = new Map();
+      for (const [layer, column] of groups.entries()) {
+        const x = lastLayer ? 105 + (WIDTH - 210) * layer / lastLayer : WIDTH / 2;
+        const anchor = column.findIndex(id => spine.has(id));
+        const pivot = anchor >= 0 ? anchor : (column.length - 1) / 2;
+        const step = Math.min(70, (center - 96) / Math.max(pivot, column.length - 1 - pivot, 1));
+        for (const [i, id] of column.entries()) {
+          const y = center + (i - pivot) * step;
+          if (!nodes.has(id)) {
+            points.set(id, { x, y });
+            continue;
+          }
+          const lock = scene.layout?.[id];
+          const point = { x: lock?.locked ? lock.x : x, y: lock?.locked ? lock.y : y, layer, ...nodeSize(nodes.get(id).label || id) };
+          points.set(id, point);
+          positions.set(id, point);
+        }
+      }
+      const routes = edges.map(({ id, src, dst }) => {
+        const start = points.get(src), end = points.get(dst);
+        const obstacles = [...positions].filter(([id]) => id !== src && id !== dst).map(([, point]) => point);
+        const defaultRoute = (chains.get(id) ?? [src, dst]).map(id => points.get(id));
+        if (!forward.has(id)) {
+          const outerY = (start.y + end.y) / 2 <= center ? 78 : HEIGHT - 62;
+          defaultRoute.splice(1, 0, { x: start.x, y: outerY }, { x: end.x, y: outerY });
+        }
+        const adjusted = defaultRoute.filter((point, i, route) => !i || i === route.length - 1
+          || obstacles.every(box => !segmentHitsBox(point, point, box, 5)));
+        const routed = [start];
+        for (let i = 1; i < adjusted.length; i++) routed.push(...avoidNodes(adjusted[i - 1], adjusted[i], obstacles).slice(1));
+        return { id, src, dst, points: routed };
+      });
+      const { metrics, score } = measureRoutes(positions, routes);
+      return { positions, edgeRoutes: new Map(routes.map(({ id, points }) => [id, points])), layers: columns.length, metrics, score };
+    }
+    const result = [0, 1, 2].map(candidate).sort((a, b) => {
+      for (const [i, score] of a.score.entries()) if (score !== b.score[i]) return score - b.score[i];
+      return 0;
+    })[0];
+    const { score, ...layout } = result;
+    return layout;
   }
 
   function computeSharedScale(graphs, scaleConfig = {}) {
-    const wMin = 2;
-    const wMax = 16;
+    const log = scaleConfig.mode === "log";
+    const normalized = scaleConfig.mode === "fuel_normalized";
+    const wMin = log ? 2 : 1.8;
+    const wMax = log ? 16 : 20;
+    const valueFor = (value, fuel) => normalized ? (fuel > 0 ? value / fuel : 0) : value;
     let maximum = 0;
-    for (const { edges } of graphs) {
-      for (const { value } of edges) {
-        if (Number.isFinite(value)) maximum = Math.max(maximum, value);
+    for (const graph of graphs) {
+      for (const { value } of graph.edges) {
+        if (Number.isFinite(value)) maximum = Math.max(maximum, valueFor(value, graph.fuel_element_consumption));
       }
     }
     const fMax = scaleConfig.maximum ?? maximum;
     const absolute = scaleConfig.threshold;
     const fMin = Math.max(1e-12, Number.isFinite(absolute) ? absolute : fMax * 1e-4);
-    const log = scaleConfig.mode !== "linear";
-    const lower = log ? Math.log10(fMin) : fMin;
-    const range = (log ? Math.log10(fMax) : fMax) - lower;
-    function widthFor(value) {
-      if (!(value > 0)) return wMin;
-      if (fMax <= fMin || range === 0) return (wMin + wMax) / 2;
-      const bounded = Math.max(fMin, Math.min(fMax, value));
-      const ratio = ((log ? Math.log10(bounded) : bounded) - lower) / range;
-      return wMin + (wMax - wMin) * ratio;
+    function ratioFor(value, fuel) {
+      const effective = valueFor(value, fuel);
+      if (!log) return fMax > 0 ? Math.min(1, Math.max(0, effective / fMax)) : 0;
+      if (fMax <= fMin) return .5;
+      const bounded = Math.max(fMin, Math.min(fMax, effective));
+      return (Math.log10(bounded) - Math.log10(fMin)) / (Math.log10(fMax) - Math.log10(fMin));
     }
-    return { fMin, fMax, widthFor };
+    function widthFor(value, fuel) {
+      if (!(value > 0)) return log ? wMin : 0;
+      return wMin + (wMax - wMin) * ratioFor(value, fuel);
+    }
+    const sampleWidth = value => normalized ? widthFor(value, 1) : widthFor(value);
+    return { fMin, fMax, normalized, widthFor, sampleWidth, ratioFor };
   }
 
   function reactionPosition(node, graph, positions, layout, scene, reserved) {
@@ -516,10 +688,23 @@
   }
 
   function updateFlowPhase(svg, phase) {
-    const offset = -normalizePhase(phase) * FLOW_PERIOD;
+    const progress = normalizePhase(phase);
     for (const pulse of svg.querySelectorAll("[data-flow-pulse]")) {
-      pulse.setAttribute("stroke-dashoffset", offset);
+      pulse.setAttribute("stroke-dashoffset", -progress * Number(pulse.getAttribute("data-flow-period")));
     }
+    for (const ring of svg.querySelectorAll("[data-fuel-pulse]")) {
+      ring.setAttribute("r", Number(ring.getAttribute("data-fuel-pulse")) * (1 + 1.2 * progress));
+      ring.setAttribute("opacity", .8 * (1 - progress));
+    }
+    for (const ember of svg.querySelectorAll("[data-ember]")) placeEmber(ember, progress);
+  }
+
+  function placeEmber(ember, phase) {
+    const offset = Number(ember.getAttribute("data-ember-offset"));
+    const progress = (phase + offset) % 1;
+    ember.setAttribute("cx", Number(ember.getAttribute("data-ember-x")) + 10 * Math.sin(2 * Math.PI * (progress + offset)));
+    ember.setAttribute("cy", HEIGHT * (.98 - .5 * progress));
+    ember.setAttribute("opacity", Number(ember.getAttribute("data-ember-opacity")) * Math.sin(Math.PI * progress));
   }
 
   function elementCurve(source, target, paired) {
@@ -538,111 +723,232 @@
       : Math.min(HEIGHT - 58, Math.max(source.y, target.y) + 90);
     const c1 = { x: source.x + horizontal + shiftX, y: (isBackEdge ? outerY : source.y) + shiftY };
     const c2 = { x: target.x - horizontal + shiftX, y: (isBackEdge ? outerY : target.y) + shiftY };
-    const start = boundary(source, c1, 3);
-    const end = boundary(target, c2, 3);
+    const start = orbBoundary(source, c1);
+    const end = orbBoundary(target, c2);
     return {
       points: [start, c1, c2, end], isBackEdge,
       d: `M${start.x} ${start.y} C${c1.x} ${c1.y} ${c2.x} ${c2.y} ${end.x} ${end.y}`,
     };
   }
 
-  function curvePoint([a, b, c, d], t) {
+  function orbBoundary(point, target) {
+    const distance = Math.hypot(target.x - point.x, target.y - point.y);
+    if (!distance) return point;
+    const ratio = (point.orbRadius + 2) / distance;
+    return { x: point.x + (target.x - point.x) * ratio, y: point.y + (target.y - point.y) * ratio };
+  }
+
+  function routedElementCurve(source, target, route, paired) {
+    if (!route?.length) return elementCurve(source, target, paired);
+    const inner = route.slice(1, -1);
+    const points = [orbBoundary(source, inner[0] ?? target), ...inner, orbBoundary(target, inner.at(-1) ?? source)];
+    return {
+      points,
+      polyline: true,
+      isBackEdge: target.layer <= source.layer,
+      d: points.map(({ x, y }, index) => `${index ? "L" : "M"}${x} ${y}`).join(" "),
+    };
+  }
+
+  function curvePoint(points, t, polyline = false) {
+    if (polyline) {
+      const lengths = points.slice(1).map((point, i) => Math.hypot(point.x - points[i].x, point.y - points[i].y));
+      let distance = t * lengths.reduce((sum, length) => sum + length, 0);
+      let index = 0;
+      while (index < lengths.length - 1 && distance > lengths[index]) distance -= lengths[index++];
+      const a = points[index], b = points[index + 1];
+      const local = distance / (lengths[index] || 1);
+      return { x: a.x + local * (b.x - a.x), y: a.y + local * (b.y - a.y), angle: Math.atan2(b.y - a.y, b.x - a.x) * 180 / Math.PI };
+    }
+    const [a, b, c, d] = points;
     const m = 1 - t;
     const coordinate = key => m ** 3 * a[key] + 3 * m ** 2 * t * b[key] + 3 * m * t ** 2 * c[key] + t ** 3 * d[key];
     const tangent = key => m ** 2 * (b[key] - a[key]) + 2 * m * t * (c[key] - b[key]) + t ** 2 * (d[key] - c[key]);
     return { x: coordinate("x"), y: coordinate("y"), angle: Math.atan2(tangent("y"), tangent("x")) * 180 / Math.PI };
   }
 
-  function flowArrow(group, color) {
+  function flowArrow(group, color, prominent) {
     const arrow = svgElement("path", {
-      d: "M-4 -3 L4 0 -4 3Z", fill: color, "data-flow-arrow": "", "pointer-events": "none",
+      d: prominent ? "M-5 -3.5 L5 0 -5 3.5Z" : "M-4 -3 L4 0 -4 3Z",
+      fill: color, "data-flow-arrow": "", "pointer-events": "none",
     });
     group.append(arrow);
     return arrow;
   }
 
-  function flowBadge(group, curve, name, palette) {
-    const width = Math.max(32, 8 * [...name].length + 12);
-    const point = curvePoint(curve.points, .44);
-    const badge = svgElement("g", {
-      "data-companion-badge": "", transform: `translate(${point.x} ${point.y})`, "pointer-events": "none",
-    });
-    badge.append(
-      svgElement("rect", { x: -width / 2, y: -9, width, height: 18, rx: 9, fill: palette.badgeBg, stroke: palette.line }),
-      svgText(0, 0, `+${name}`, { fill: palette.text, "font-size": 10, "text-anchor": "middle", "dominant-baseline": "central" }),
-    );
-    group.append(badge);
-    return { badge, width, point };
+
+  function gradient(defs, tag, id, attributes, stops) {
+    if (defs.querySelector("#" + id)) return "url(#" + id + ")";
+    const element = svgElement(tag, { id, ...attributes });
+    for (const [offset, color, opacity] of stops) {
+      element.append(svgElement("stop", { offset, "stop-color": color, "stop-opacity": opacity }));
+    }
+    defs.append(element);
+    return "url(#" + id + ")";
+  }
+
+  function drawBackground(panel, theme, phase, defs, prefix, reducedMotion) {
+    const palette = backgroundThemes[theme];
+    const backdrop = (fill, attributes = {}) => panel.append(svgElement("rect", { width: WIDTH, height: HEIGHT, fill, ...attributes }));
+    backdrop(palette.bg, { "data-stage-background": theme });
+    const radial = (name, attrs, stops) => gradient(defs, "radialGradient", prefix + name, attrs, stops);
+    if (theme === "flame") {
+      backdrop(gradient(defs, "linearGradient", prefix + "-burn", { x2: "100%", y2: 0 }, [
+        ["0%", "#0c1b36"], ["30%", "#0a0f1d"], ["52%", "#1f1009"],
+        ["66%", "#34170a"], ["84%", "#1d0e08"], ["100%", "#130a07"],
+      ]));
+      for (const [name, cx, cy, rx, ry, color, opacity] of [
+        ["front", .60, .62, .13, .50, "#ff7a1a", .11], ["base", .58, .90, .1, .08, "#3b82f6", .12],
+      ]) {
+        const fill = radial("-" + name, {}, [["0%", color, opacity], ["100%", color, 0]]);
+        panel.append(svgElement("ellipse", { cx: WIDTH * cx, cy: HEIGHT * cy, rx: WIDTH * rx, ry: HEIGHT * ry, fill }));
+      }
+    } else if (theme === "paper" || theme === "ember") {
+      const warm = palette.light ? [["0%", "#ffc993", .55], ["50%", "#ffe2c4", .25], ["100%", "#ffe2c4", 0]]
+        : [["0%", "#ff6a1a", .30], ["45%", "#9a300a", .12], ["100%", "#9a300a", 0]];
+      backdrop(radial("-warmth", { cx: palette.light ? "55%" : "50%", cy: palette.light ? "120%" : "118%", r: palette.light ? "85%" : "80%" }, warm));
+    }
+    if (!palette.light) backdrop(radial("-vignette", {}, [["55%", "#000", 0], ["100%", "#000", .5]]));
+    if (theme === "ember" && !reducedMotion) {
+      const random = (i, k) => {
+        const value = Math.sin(12.9898 * i + 78.233 * k) * 43758.5453;
+        return value - Math.floor(value);
+      };
+      for (let i = 0; i < 18; i++) {
+        const ember = svgElement("circle", {
+          r: .7 + 1.2 * random(i, 1), fill: "#ffb36b", "data-ember": "",
+          "data-ember-x": 18 + (WIDTH - 36) * random(i, 2),
+          "data-ember-offset": random(i, 3), "data-ember-opacity": .12 + .18 * random(i, 4),
+        });
+        placeEmber(ember, phase);
+        panel.append(ember);
+      }
+    }
+  }
+
+  function roundedRoute(points) {
+    const first = points[0], last = points.at(-1);
+    let route = "M" + first.x + " " + first.y;
+    for (let i = 1; i < points.length - 1; i++) {
+      const at = points[i];
+      const near = point => {
+        const distance = Math.hypot(at.x - point.x, at.y - point.y);
+        const ratio = Math.min(.24, 6 / (distance || 1));
+        return { x: at.x + (point.x - at.x) * ratio, y: at.y + (point.y - at.y) * ratio };
+      };
+      const a = near(points[i - 1]), b = near(points[i + 1]);
+      route += " L" + a.x + " " + a.y + " Q" + at.x + " " + at.y + " " + b.x + " " + b.y;
+    }
+    return route + " L" + last.x + " " + last.y;
+  }
+
+  function drawFlowTube(group, curve, style) {
+    const { width, ratio, sourceFamily, targetFamily, palette, phase, isPrimary, defs, gradientId, source, target } = style;
+    const [sourceColor, , sourceDark] = families[sourceFamily];
+    const [targetColor, targetLight, targetDark] = families[targetFamily];
+    const pulseColor = palette.light ? targetColor : targetLight;
+    const base = { d: curve.d, fill: "none", "stroke-linecap": "round", "stroke-linejoin": "round" };
+    if (width > 0) {
+      const color = gradient(defs, "linearGradient", gradientId, {
+        gradientUnits: "userSpaceOnUse", x1: source.x, y1: source.y, x2: target.x, y2: target.y,
+      }, palette.light && !isPrimary
+        ? [["0%", sourceDark], ["100%", targetDark]]
+        : [["0%", sourceColor], ["100%", targetColor]]);
+      if (isPrimary) group.append(svgElement("path", { ...base, stroke: palette.glow, "stroke-width": width + 6, opacity: .16 }));
+      group.append(svgElement("path", {
+        ...base, stroke: color, "stroke-width": width, opacity: palette.light ? .38 : .28 + .30 * ratio,
+        "data-edge-base": "", class: "element-flow-base",
+      }));
+      if (!palette.light) group.append(svgElement("path", {
+        ...base, stroke: "#fff", "stroke-width": Math.max(.8, .28 * width), opacity: .16, "pointer-events": "none",
+      }));
+      const period = Math.round(52 - 34 * Math.sqrt(ratio));
+      const dash = Math.max(4, Math.min(12, width * .75));
+      group.append(svgElement("path", {
+        ...base, stroke: pulseColor, "stroke-width": Math.max(1.2, .42 * width),
+        "stroke-dasharray": dash + " " + (period - dash), "stroke-dashoffset": -phase * period,
+        opacity: isPrimary ? .96 : .73, "data-flow-pulse": "", "data-flow-period": period,
+        "pointer-events": "none",
+      }));
+    }
+    group.append(svgElement("path", { ...base, stroke: "transparent", "stroke-width": Math.max(16, width + 8) }));
+    return palette.light ? families[targetFamily][2] : targetLight;
+  }
+
+  function edgePercentLabel(group, curve, label, width, primary, palette, occupied) {
+    const size = { width: [...label].length * 6.4 + 8, height: 17 };
+    const pointAt = value => curvePoint(curve.points, value, curve.polyline);
+    let chosen;
+    for (const extra of [0, -16, 16, -32, 32, -48, 48, -70, 70]) {
+      for (const t of [.34, .50, .24, .66, .15, .80]) {
+        const point = pointAt(t);
+        const angle = point.angle * Math.PI / 180;
+        const shift = width / 2 + 5 + extra;
+        const candidate = { ...size, x: point.x + Math.sin(angle) * shift, y: point.y - Math.cos(angle) * shift };
+        if (candidate.x - size.width / 2 < 5 || candidate.x + size.width / 2 > WIDTH - 5
+            || candidate.y < 65 || candidate.y > HEIGHT - 45) continue;
+        if (occupied.some(box => Math.abs(candidate.x - box.x) < (box.width + size.width) / 2
+            && Math.abs(candidate.y - box.y) < (box.height + size.height) / 2)) continue;
+        chosen = candidate;
+        break;
+      }
+      if (chosen) break;
+    }
+    const position = chosen ?? { ...pointAt(.5), ...size };
+    occupied.push(position);
+    group.append(svgText(position.x, position.y, label, {
+      fill: primary ? palette.primary : palette.muted, stroke: palette.outline,
+      "stroke-width": 3, "paint-order": "stroke", "text-anchor": "middle", "dominant-baseline": "central",
+      "font-size": 10.5, "font-weight": primary ? 700 : 500, "data-edge-percent": "", "pointer-events": "none",
+    }));
   }
 
   function drawElementEdge(edge, context) {
-    const { graph, positions, pairKeys, primaryKeys, scale, palette, options } = context;
-    const source = positions.get(edge.src);
-    const target = positions.get(edge.dst);
+    const { graph, positions, edgeRoutes, pairKeys, primaryKeys, companionKeys, scale, palette, options,
+      nodeFamilies, occupied, labels, defs, prefix, edgeIndex } = context;
+    const source = positions.get(edge.src), target = positions.get(edge.dst);
     if (!source || !target) return null;
-    const key = `${edge.src}->${edge.dst}`;
+    const key = edge.src + "->" + edge.dst;
     const selected = options.selectedEdgeKey === key;
-    const strict = edge.basis === "unique";
-    const width = scale.widthFor(edge.value);
-    const curve = elementCurve(source, target, pairKeys.has(`${edge.dst}->${edge.src}`));
-    const color = strict ? palette.flowBase : palette.estimated;
-    const basisLabel = strict ? "严格" : "含估算";
-    const label = `${edge.src} → ${edge.dst} · ${formatNumber(edge.value)} ${graph.unit} · ${basisLabel} · ${percent(edge.share_of_src_out)}${edge.is_cycle_backref ? " · 回指" : ""}`;
+    const isPrimary = primaryKeys.has(key);
+    const width = edge.value > 0 ? scale.widthFor(edge.value, graph.fuel_element_consumption) : 0;
+    const ratio = edge.value > 0 ? scale.ratioFor(edge.value, graph.fuel_element_consumption) : 0;
+    const curve = routedElementCurve(source, target, edgeRoutes?.get(key), pairKeys.has(edge.dst + "->" + edge.src));
+    if (curve.polyline) curve.d = roundedRoute(curve.points);
+    const description = edge.src + " → " + edge.dst + " · " + formatNumber(edge.value) + " " + graph.unit
+      + " · " + percent(edge.share_of_src_out) + (edge.is_cycle_backref ? " · 回指" : "");
     const group = svgElement("g", {
       "data-edge-key": key, "data-back-edge": curve.isBackEdge ? "true" : undefined,
       "data-trace-backref": edge.is_cycle_backref ? "true" : undefined,
-      "aria-label": label, class: "element-edge",
-      opacity: options.selectedEdgeKey && !selected ? .42 : 1,
+      "data-primary-path": isPrimary ? "true" : undefined, "data-nonprimary": primaryKeys.size && !isPrimary ? "" : undefined,
+      "aria-label": description, class: "element-edge",
+      opacity: selected || isPrimary ? 1 : primaryKeys.size || options.selectedEdgeKey ? (palette.light ? .72 : .56) : curve.isBackEdge ? .55 : .82,
     });
-    group.append(
-      svgElement("title", {}, label),
-      svgElement("path", {
-        d: curve.d, fill: "none", stroke: color, "stroke-width": width, "stroke-linecap": "round",
-        "stroke-dasharray": strict ? undefined : "8 6", opacity: strict ? .34 : .24,
-        "data-edge-basis": strict ? "unique" : "estimated", class: "element-flow-base",
-      }),
-    );
-    if (edge.value > 0) {
-      group.append(svgElement("path", {
-        d: curve.d, fill: "none", stroke: strict ? palette.flowPulse : palette.estimated,
-        "stroke-width": Math.max(1.4, width * .42), "stroke-linecap": "round",
-        "stroke-dasharray": strict ? "14 22" : "6 30", "stroke-dashoffset": -normalizePhase(options.phase ?? 0) * FLOW_PERIOD,
-        opacity: strict ? .95 : .78, "data-flow-pulse": "", "pointer-events": "none",
-      }));
-    }
-    group.append(svgElement("path", {
-      d: curve.d, fill: "none", stroke: "transparent", "stroke-width": Math.max(16, width + 6),
-    }));
-    const arrow = flowArrow(group, color);
-    const companion = edge.primary_companion ? flowBadge(group, curve, edge.primary_companion, palette) : null;
-    const defaultBadge = selected || primaryKeys.has(key);
-    function showCompanion(visible) {
-      let position = curvePoint(curve.points, .56);
-      if (companion) {
-        companion.badge.setAttribute("display", visible ? "inline" : "none");
-        if (visible && Math.abs(position.x - companion.point.x) < companion.width / 2 + 4
-            && Math.abs(position.y - companion.point.y) < 13) position = curvePoint(curve.points, .74);
+    group.append(svgElement("title", {}, description));
+    const arrowColor = drawFlowTube(group, curve, {
+      width, ratio, sourceFamily: nodeFamilies.get(edge.src) ?? "c1", targetFamily: nodeFamilies.get(edge.dst) ?? "c1",
+      palette, phase: normalizePhase(options.phase ?? 0), isPrimary, defs, gradientId: prefix + "-edge-" + edgeIndex, source, target,
+    });
+    const arrow = flowArrow(group, arrowColor, palette.light);
+    const position = curvePoint(curve.points, .56, curve.polyline);
+    arrow.setAttribute("transform", "translate(" + position.x + " " + position.y + ") rotate(" + position.angle + ")");
+    const percentage = options.scene.show_percentages && edge.share_of_src_out >= .01;
+    const companion = edge.primary_companion;
+    if (percentage) {
+      const text = percent(edge.share_of_src_out);
+      const combined = companion && (isPrimary || selected || companionKeys.has(key)) ? text + " · +" + formatFormula(companion) : text;
+      const label = svgElement("g", { "data-edge-label-key": key, "aria-hidden": "true" });
+      edgePercentLabel(label, curve, combined, width, isPrimary, palette, occupied);
+      if (companion && combined === text) {
+        const item = label.firstElementChild;
+        group.addEventListener("mouseenter", () => { item.textContent = text + " · +" + formatFormula(companion); });
+        group.addEventListener("mouseleave", () => { item.textContent = text; });
       }
-      arrow.setAttribute("transform", `translate(${position.x} ${position.y}) rotate(${position.angle})`);
-    }
-    showCompanion(defaultBadge);
-    if (companion && !defaultBadge) {
-      group.addEventListener("mouseenter", () => showCompanion(true));
-      group.addEventListener("focus", () => showCompanion(true));
-      group.addEventListener("mouseleave", () => showCompanion(false));
-      group.addEventListener("blur", () => showCompanion(false));
-    }
-    if (options.scene.show_percentages && edge.src === options.scene.selection?.focus_species && edge.share_of_src_out > 0) {
-      const point = curvePoint(curve.points, .29);
-      group.append(svgText(point.x, point.y - 9, percent(edge.share_of_src_out), {
-        fill: color, stroke: palette.bg, "stroke-width": 3,
-        "paint-order": "stroke", "text-anchor": "middle", "font-size": 12, "pointer-events": "none",
-      }));
+      labels.append(label);
     }
     if (edge.is_cycle_backref) {
-      const point = curvePoint(curve.points, .59);
-      group.append(svgText(point.x, point.y + 15, "回指", {
-        fill: palette.muted, stroke: palette.bg, "stroke-width": 3,
+      group.append(svgText(position.x, position.y + 15, "回指", {
+        fill: palette.muted, stroke: palette.outline, "stroke-width": 3,
         "paint-order": "stroke", "text-anchor": "middle", "font-size": 11, "pointer-events": "none",
       }));
     }
@@ -650,44 +956,99 @@
       group.setAttribute("aria-pressed", selected);
       bindActivate(group, () => options.onEdgeSelect(key));
     }
+    if (options.cascade && edge.value > 0) {
+      group.dataset.cascadeFrom = source.layer;
+      group.dataset.cascadeTo = target.layer;
+      group.dataset.cascadeOpacity = group.getAttribute("opacity");
+      if (!curve.isBackEdge && source.layer < target.layer) {
+        const id = prefix + "-reveal-" + edgeIndex;
+        const mask = svgElement("mask", { id, maskUnits: "userSpaceOnUse", x: 0, y: 0, width: WIDTH, height: HEIGHT });
+        mask.append(svgElement("path", { d: curve.d, pathLength: 100, fill: "none", stroke: "white",
+          "stroke-width": width + 14, "stroke-dasharray": "100 100", "data-cascade-mask": id }));
+        defs.append(mask);
+        group.dataset.cascadeMaskId = id;
+      }
+    }
     return group;
   }
 
-  function drawElementNode(node, position, palette, options) {
-    const { scene } = options;
-    const selection = scene.selection ?? scene;
-    const sources = selection.source_species?.length ? selection.source_species : [selection.start_species];
-    const rings = [
-      sources.includes(node.id) && palette.fuelRing,
-      selection.end_species === node.id && palette.productRing,
-      selection.focus_species === node.id && palette.focusRing,
-    ].filter(Boolean);
-    const label = scene.labels?.[node.id] ?? node.label ?? node.id;
-    const width = Math.max(position.width, nodeSize(label).width);
-    const height = position.height;
-    const group = svgElement("g", {
-      transform: `translate(${position.x} ${position.y})`, "data-node-id": node.id, "data-layer": position.layer,
-      "data-trace-depth": position.traceDepth,
-      "aria-label": `物种 ${node.label ?? node.id}`, class: "graph-node species element-species",
-    });
-    group.append(svgElement("title", {}, node.label ?? node.id));
-    for (const [index, ring] of rings.entries()) {
-      const pad = 3 + index * 4;
-      group.append(svgElement("rect", {
-        x: -width / 2 - pad, y: -height / 2 - pad, width: width + pad * 2, height: height + pad * 2,
-        rx: height / 2 + pad, fill: "none", stroke: ring, "stroke-opacity": .5, "stroke-width": 1.8,
-      }));
+  function updateCascadePhase(svg, phase, totalLayers) {
+    const layerCount = Math.max(1, totalLayers);
+    const revealEnd = .75;
+    const step = revealEnd / layerCount;
+    const fade = step * .35;
+    const clamp = value => Math.max(0, Math.min(1, value));
+    const position = normalizePhase(phase);
+    const active = Math.min(layerCount, Math.floor(position / step) + 1);
+    const badge = svg.querySelector("[data-cascade-badge]");
+    if (badge) badge.textContent = `第 ${active}/${layerCount} 层 · 叙事顺序，非物理时间`;
+    for (const node of svg.querySelectorAll("[data-layer]")) {
+      const layer = Number(node.dataset.layer);
+      const alpha = layer === 0 ? 1 : clamp((position - layer * step) / fade);
+      node.setAttribute("opacity", alpha);
+      node.setAttribute("visibility", alpha > 0 ? "visible" : "hidden");
     }
+    const labels = new Map(Array.from(svg.querySelectorAll("[data-edge-label-key]"), node => [node.dataset.edgeLabelKey, node]));
+    for (const edge of svg.querySelectorAll("[data-cascade-from]")) {
+      const from = Number(edge.dataset.cascadeFrom), to = Number(edge.dataset.cascadeTo);
+      const maskId = edge.dataset.cascadeMaskId;
+      const progress = maskId ? clamp((position - from * step) / ((to - from) * step)) : clamp((position - revealEnd) / fade);
+      edge.setAttribute("opacity", progress > 0 ? Number(edge.dataset.cascadeOpacity) * (maskId ? 1 : progress) : 0);
+      edge.setAttribute("visibility", progress > 0 ? "visible" : "hidden");
+      if (maskId) {
+        const maskPath = svg.querySelector(`[data-cascade-mask="${maskId}"]`);
+        maskPath.setAttribute("stroke-dashoffset", (1 - progress) * 100);
+        if (progress < 1) edge.setAttribute("mask", `url(#${maskId})`);
+        else edge.removeAttribute("mask");
+      }
+      const label = labels.get(edge.dataset.edgeKey);
+      if (label) label.setAttribute("visibility", (maskId ? progress === 1 : progress > 0) ? "visible" : "hidden");
+    }
+  }
+
+  function drawSpeciesOrb(group, style) {
+    const { family, radius, palette, phase, isPrimary, defs, prefix, isFocus, label } = style;
+    const [color, light, dark] = families[family];
+    const glow = gradient(defs, "radialGradient", prefix + "-glow-" + family, {}, [["0%", color, .55], ["100%", color, 0]]);
+    const orb = gradient(defs, "radialGradient", prefix + "-orb-" + family, { cx: "36%", cy: "30%", r: "72%" }, [
+      ["0%", "#fff", .95], ["22%", light], ["62%", color], ["100%", dark],
+    ]);
+    const ring = (r, stroke, width, opacity, attributes = {}) => svgElement("circle", {
+      r, fill: "none", stroke, "stroke-width": width, opacity, ...attributes,
+    });
     group.append(
-      svgElement("rect", {
-        x: -width / 2, y: -height / 2, width, height, rx: height / 2, fill: palette.panel,
-        stroke: rings.at(-1) ?? palette.line, "stroke-width": rings.length ? 1.8 : 1.2,
-      }),
-      svgText(0, 0, label, {
-        fill: palette.text, "font-size": Math.min(21, Math.max(11, width / (Math.max(1, label.length) * .64))),
-        "font-weight": 650, "text-anchor": "middle", "dominant-baseline": "central",
-      }),
+      svgElement("circle", { r: radius * 2.1, fill: glow, opacity: palette.light ? .33 : isPrimary ? .62 : .32, "pointer-events": "none" }),
+      svgElement("circle", { r: radius, fill: orb, "data-species-orb": "", "data-species-family": family }),
+      ring(radius - .5, light, .8, .55, { "pointer-events": "none" }),
     );
+    if (family === "fuel") group.append(ring(radius * (1 + 1.2 * phase), color, 1.2, .8 * (1 - phase), {
+      "data-fuel-pulse": radius, "pointer-events": "none",
+    }));
+    if (family === "end") group.append(ring(radius + 5, color, 1.4, .85), ring(radius + 9, color, 1, .35));
+    if (isPrimary) group.append(ring(radius + 4, palette.glow, 1.4, .85, { "pointer-events": "none" }));
+    if (isFocus) group.append(ring(radius + 7, palette.muted, .8, .54, { "pointer-events": "none" }));
+    group.append(svgText(0, radius + 15, formatFormula(label), {
+      fill: isPrimary ? palette.text : palette.muted, stroke: palette.outline, "stroke-width": 4,
+      "paint-order": "stroke", "font-size": isPrimary ? 14 : 12.5, "font-weight": isPrimary ? 700 : 600,
+      "text-anchor": "middle",
+    }));
+  }
+
+  function drawElementNode(node, position, palette, options) {
+    const { scene, graph, throughMax, primaryNodes, nodeFamilies, defs, prefix } = options;
+    const selection = scene.selection ?? scene;
+    const label = scene.labels?.[node.id] ?? node.label ?? node.id;
+    const radius = orbRadius(node, throughMax);
+    const group = svgElement("g", {
+      transform: "translate(" + position.x + " " + position.y + ")", "data-node-id": node.id, "data-layer": position.layer,
+      "data-trace-depth": position.traceDepth,
+      "aria-label": "物种 " + (node.label ?? node.id), class: "graph-node species element-species",
+    });
+    group.append(svgElement("title", {}, (node.label ?? node.id) + " · " + formatNumber(throughput(node)) + " " + graph.unit));
+    drawSpeciesOrb(group, {
+      family: nodeFamilies.get(node.id), radius, palette, phase: normalizePhase(options.phase ?? 0),
+      isPrimary: primaryNodes.has(node.id), isFocus: selection.focus_species === node.id, defs, prefix, label,
+    });
     const select = options.onSpeciesSelect ? () => options.onSpeciesSelect(node.id) : null;
     const move = options.onMove ? next => options.onMove(node.id, next) : null;
     if (select && move) bindDrag(group, position, { select, move });
@@ -695,45 +1056,70 @@
     return group;
   }
 
+  function orbRadius(node, maximum) {
+    const ratio = maximum > 0 ? Math.min(1, throughput(node) / maximum) : 0;
+    return 7 + 13 * Math.sqrt(ratio);
+  }
+
   function elementLegend(panel, graph, scale, palette) {
-    const estimatedLabel = graph.allocation_method === "proportional" ? "虚线 = 比例分配估算" : "虚线 = 组成匹配估算";
-    panel.append(
-      svgElement("path", { d: "M615 26h24", fill: "none", stroke: palette.flowBase, "stroke-width": 3 }),
-      svgText(647, 30, "实线 = 严格元素通量", { fill: palette.muted, "font-size": 13 }),
-      svgElement("path", { d: "M795 26h24", fill: "none", stroke: palette.estimated, "stroke-width": 3, "stroke-dasharray": "8 6" }),
-      svgText(827, 30, estimatedLabel, { fill: palette.muted, "font-size": 13 }),
-      svgText(20, HEIGHT - 20,
-        `线宽对数尺度 · F_min ${formatNumber(scale.fMin)} · F_max ${formatNumber(scale.fMax)} ${graph.unit}`,
-        { fill: palette.muted, "font-size": 13 }),
-    );
+    for (const [index, fraction] of [1, .5, .1].entries()) {
+      const x = 24 + index * 171;
+      const amount = scale.fMax * fraction;
+      const label = scale.normalized ? percent(amount) : formatNumber(amount) + " " + graph.unit;
+      panel.append(
+        svgElement("path", { d: "M" + x + " 626h28", fill: "none", stroke: palette.glow,
+          "stroke-width": scale.sampleWidth(amount), "stroke-linecap": "round", "data-scale-sample": amount }),
+        svgText(x + 40, 630, label, { fill: palette.muted, "font-size": 11, "data-scale-label": "" }),
+      );
+    }
+    panel.append(svgText(570, 630, "球越大，经过该物种的 " + graph.element + " 通量越大", { fill: palette.muted, "font-size": 10.5 }));
+    for (const [index, [color, , , label]] of Object.values(families).entries()) {
+      const x = 450 + index * 100;
+      panel.append(svgElement("circle", { cx: x, cy: 607, r: 4, fill: color }),
+        svgText(x + 8, 611, label, { fill: palette.muted, "font-size": 10.5 }));
+    }
   }
 
   function drawElementPanel(panel, graph, layout, scale, palette, options) {
-    panel.append(
-      svgElement("rect", { width: WIDTH, height: HEIGHT, fill: palette.bg }),
-      svgElement("rect", { width: WIDTH, height: HEIGHT, fill: "url(#graph-grid)" }),
-    );
-    const pairKeys = new Set(graph.edges.map(edge => `${edge.src}->${edge.dst}`));
+    const { theme, defs, prefix, throughMax } = options;
+    drawBackground(panel, theme, normalizePhase(options.phase ?? 0), defs, prefix,
+      typeof matchMedia !== "undefined" && matchMedia("(prefers-reduced-motion: reduce)").matches);
+    const pairKeys = new Set(graph.edges.map(edge => edge.src + "->" + edge.dst));
     const ranked = [...graph.edges].sort((a, b) => b.value - a.value || compareIds(a.src, b.src) || compareIds(a.dst, b.dst));
-    const primaryKeys = new Set(ranked.slice(0, 6).map(edge => `${edge.src}->${edge.dst}`));
-    for (const edge of [...ranked].reverse()) {
-      const band = drawElementEdge(edge, { graph, positions: layout.positions, pairKeys, primaryKeys, scale, palette, options });
-      if (band) panel.append(band);
-    }
+    const primaryKeys = new Set(graph.primary_path?.found ? graph.primary_path.edge_keys : []);
+    const primaryNodes = new Set(graph.primary_path?.found ? graph.primary_path.nodes : []);
+    const companionKeys = new Set(ranked.slice(0, 8).map(edge => edge.src + "->" + edge.dst));
+    const nodeFamilies = new Map(graph.nodes.map(node => [node.id, speciesFamily(node, graph, options.scene)]));
+    const tubePositions = new Map(graph.nodes.flatMap(node => {
+      const point = layout.positions.get(node.id);
+      return point ? [[node.id, { ...point, orbRadius: orbRadius(node, throughMax) }]] : [];
+    }));
+    const occupied = graph.nodes.flatMap(node => {
+      const point = layout.positions.get(node.id);
+      if (!point) return [];
+      const radius = orbRadius(node, throughMax);
+      return [{ ...point, width: 2 * radius + 8, height: 2 * radius + 8 },
+        { x: point.x, y: point.y + radius + 12, width: nodeSize(node.label || node.id, radius).width, height: 16 }];
+    });
+    const labels = svgElement("g", { "data-edge-labels": "", "pointer-events": "none" });
+    const edgeGroups = ranked.map((edge, edgeIndex) => drawElementEdge(edge, {
+      graph, positions: tubePositions, edgeRoutes: layout.edgeRoutes, pairKeys, primaryKeys, companionKeys, scale, palette,
+      options, nodeFamilies, occupied, labels, defs, prefix, edgeIndex,
+    })).filter(Boolean);
+    panel.append(...edgeGroups.reverse());
     for (const node of graph.nodes) {
       const position = layout.positions.get(node.id);
-      if (position) panel.append(drawElementNode(node, position, palette, options));
+      if (position) panel.append(drawElementNode(node, position, palette, { ...options, graph, primaryNodes, nodeFamilies }));
     }
-    const representative = options.representative;
-    const axis = options.caseData?.axis;
-    const rawCoordinate = axis?.values?.[options.caseData?.frame];
-    const coordinates = representative?.is_integral ? representative.interval
-      : [representative?.selected_coordinate ?? rawCoordinate];
-    const physical = coordinates?.[0] != null
-      ? ` · ${coordinates.map(value => formatNumber(value, 6)).join("–")} ${representative?.coordinate_unit ?? axis?.unit ?? ""}`
-      : "";
-    const title = [options.mechanismName, options.caseData?.label ?? graph.case_id, `${graph.element} 元素通量`].filter(Boolean).join(" · ");
-    panel.append(svgText(20, 30, title + physical, { fill: palette.muted, "font-size": 14 }));
+    panel.append(labels);
+    const banner = options.conditionBanner?.summary ?? [options.mechanismName, options.caseData?.label ?? graph.case_id].filter(Boolean).join(" · ");
+    panel.append(svgText(20, 28, banner, {
+      fill: palette.text, "font-size": 13, "font-weight": 650, "data-condition-banner": "",
+      textLength: banner.length > 112 ? 940 : undefined, lengthAdjust: banner.length > 112 ? "spacingAndGlyphs" : undefined,
+    }));
+    const primary = graph.primary_path;
+    const chain = primary?.found ? "主路径：" + primary.nodes.map(formatFormula).join(" → ") : primary?.diagnostic;
+    if (chain) panel.append(svgText(20, 49, chain, { fill: palette.muted, "font-size": 11.5, "data-primary-chain": "" }));
     elementLegend(panel, graph, scale, palette);
   }
 
@@ -749,39 +1135,57 @@
     const traced = options.trace ? traceGraph(complete, options.trace, options.scene) : null;
     const current = traced?.graph ?? complete;
     const layout = traced?.layout ?? (options.layout?.positions ? options.layout : computeLayeredLayout(graphs, options.scene));
-    const palette = flowColors[options.scene.theme] ?? flowColors.dark;
+    const theme = options.scene.background ?? (options.scene.theme === "light" ? "paper" : "flame");
+    const palette = backgroundThemes[theme] ?? backgroundThemes.flame;
     const rule = options.scene.selection ?? options.scene;
     const scale = options.sharedScale ?? computeSharedScale(graphs, {
-      mode: "log", maximum: options.scene.scale?.maximum, threshold: rule.threshold_mode === "absolute" ? rule.threshold : undefined,
+      mode: options.scene.scale?.mode ?? "linear", maximum: options.scene.scale?.maximum,
+      threshold: rule.threshold_mode === "absolute" ? rule.threshold : undefined,
     });
+    const throughMax = Math.max(0, ...graphs.flatMap(item => item.nodes.map(throughput)));
     svg.replaceChildren();
     svg.setAttribute("data-graph", "element");
-    svg.setAttribute("viewBox", reference ? `0 0 ${WIDTH * 2} ${HEIGHT + 20}` : `0 0 ${WIDTH} ${HEIGHT}`);
+    svg.setAttribute("viewBox", reference ? "0 0 " + (WIDTH * 2) + " " + (HEIGHT + 20) : "0 0 " + WIDTH + " " + HEIGHT);
     svg.setAttribute("font-family", "Segoe UI, Microsoft YaHei UI, PingFang SC, sans-serif");
-    svg.append(
-      svgElement("title", {}, `${graph.element} 元素通量网络`),
-      svgElement("desc", {}, "流带方向和线宽表示元素转移方向和通量。估算边用虚线标注。"),
-    );
     const defs = svgElement("defs");
-    const grid = svgElement("pattern", { id: "graph-grid", width: 24, height: 24, patternUnits: "userSpaceOnUse" });
-    grid.append(svgElement("circle", { cx: 3, cy: 3, r: .9, fill: palette.grid }));
-    defs.append(grid);
-    svg.append(defs);
+    svg.append(
+      svgElement("title", {}, graph.element + " 元素通量网络"),
+      svgElement("desc", {}, "流带方向和线宽表示元素转移方向和通量。"),
+      defs,
+    );
     const left = svgElement("g");
-    drawElementPanel(left, current, layout, scale, palette, options);
+    drawElementPanel(left, current, layout, scale, palette, { ...options, theme, defs, prefix: "left", throughMax });
     svg.append(left);
+    if (options.cascade && !reference) {
+      const layerCount = Math.max(1, ...Array.from(layout.positions.values(), position => position.layer + 1));
+      svg.append(svgElement("rect", { x: 691, y: 553, width: 264, height: 31, rx: 7, fill: palette.bg, stroke: palette.grid }));
+      svg.append(svgText(943, 573, "", {
+        fill: palette.text, "font-size": 13, "text-anchor": "end", "data-cascade-badge": "", "data-cascade-layers": layerCount,
+      }));
+      updateCascadePhase(svg, options.phase ?? 0, layerCount);
+    }
     if (reference) {
-      const right = svgElement("g", { transform: `translate(${WIDTH} 0)` });
-      drawElementPanel(right, reference, layout, scale, palette, { ...options, caseData: comparison.caseData, representative: comparison.representative });
+      const right = svgElement("g", { transform: "translate(" + WIDTH + " 0)" });
+      drawElementPanel(right, reference, layout, scale, palette, {
+        ...options, theme, defs, prefix: "right", throughMax, caseData: comparison.caseData,
+        representative: comparison.representative, conditionBanner: comparison.conditionBanner,
+      });
+      const bannerA = options.conditionBanner, bannerB = comparison.conditionBanner;
+      const differences = [["temperature", "温度"], ["pressure", "压力"], ["residence_time", "停留时间"],
+        ["equivalence_ratio", "当量比"], ["mixture", "混合气"]].flatMap(([key, label]) => (
+        bannerA?.[key] && bannerB?.[key] && bannerA[key] !== bannerB[key] ? [label + " " + bannerA[key] + " vs " + bannerB[key]] : []
+      ));
       svg.append(
         right,
-        svgElement("path", { d: `M${WIDTH} 0V${HEIGHT}`, stroke: palette.line }),
+        svgElement("path", { d: "M" + WIDTH + " 0V" + HEIGHT, stroke: palette.grid }),
         svgElement("rect", { y: HEIGHT, width: WIDTH * 2, height: 20, fill: palette.bg }),
-        svgText(WIDTH, HEIGHT + 14, "同布局 · 同尺度", { fill: palette.muted, "font-size": 14, "text-anchor": "middle" }),
+        svgText(WIDTH, HEIGHT + 14, differences.length ? "对照参数：" + differences.join(" · ") + " · 同布局 · 同尺度" : "同布局 · 同尺度",
+          { fill: palette.muted, "font-size": 13, "text-anchor": "middle", "data-comparison-conditions": "" }),
       );
     }
     return { layout, scale, graph: current };
   }
+
 
   function traceGraph(graph, trace, scene) {
     const depths = new Map(trace.nodes.map(item => [item.id, item.depth]));
@@ -816,7 +1220,9 @@
   }
 
   const api = {
-    renderGraph, renderElementGraph, updateFlowPhase, svgElement, formatNumber, percent, computeLayeredLayout, computeSharedScale,
+    renderGraph, renderElementGraph, updateFlowPhase, updateCascadePhase, svgElement, formatNumber, percent, computeLayeredLayout, computeSharedScale,
+    formatFormula, speciesFamily, drawSpeciesOrb, drawFlowTube,
+    stagePresentation: { drawBackground, backgroundThemes, orbRadius, elementLegend },
   };
   if (typeof window !== "undefined") window.ReactionMap = api;
   if (typeof module !== "undefined" && module.exports) module.exports = api;

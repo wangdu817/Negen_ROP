@@ -12,7 +12,11 @@ dependencies = [
     "cantera>=3.2,<3.3",
     "numpy>=1.26,<3",
     "openpyxl>=3.1,<4",
+    "pyyaml>=6,<7",
 ]
+
+[project.scripts]
+rn-pre = "rn_pre.cli:main"
 
 [project.optional-dependencies]
 test = ["pytest>=8,<10"]

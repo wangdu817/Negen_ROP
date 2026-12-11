@@ -1,0 +1,272 @@
+from test_card_3a import node, run_assertions
+
+
+def test_stage_projection_and_flat_branch(node):
+    run_assertions(node, r"""
+const assert = require('node:assert/strict');
+const path = require('node:path');
+const stage = require(path.join(path.dirname(process.argv[1]), 'stage3d.js'));
+assert.deepEqual(stage.project({ x: 80, y: 300, z: 1 }, 0, 0), { x: 80, y: 300, depth: 1 });
+assert.ok(Math.abs(stage.swayYaw(-22, 0) - stage.swayYaw(-22, 1)) < 1e-12);
+const graph = {nodes: ['A','B','C'].map(id => ({id})), edges: [
+    {src:'A',dst:'B',value:2}, {src:'B',dst:'C',value:1}
+], primary_path: {found:true, nodes:['A','B','C']}};
+const layout = {positions: new Map(graph.nodes.map((n,i) => [n.id, {x:100+140*i,y:325,layer:i}]))};
+const assignment = stage.branchDepths(graph, layout, {yaw:-22,pitch:18});
+assert.equal(assignment.flat, true);
+assert.deepEqual([...assignment.depths.values()], [0,0,0]);
+""")
+
+import os
+import re
+import subprocess
+from dataclasses import replace
+from importlib.resources import files
+
+import numpy as np
+from PIL import Image
+from rn_pre.exporters import export_html, export_scene
+from rn_pre.solvers import default_gri30_temperature_sweep, solve_psr
+from rn_pre.web.workbench import default_scene
+
+
+def test_stage_browser_camera_percent_and_stacks(tmp_path):
+    data = default_gri30_temperature_sweep()
+    scene = replace(default_scene(data), sweep_case_ids=("psr-steady-T1300", "psr-steady-T1700"))
+    html = tmp_path / "stage.html"
+    export_html(data, replace(scene, view_mode="stage3d"), html)
+    driver = files("playwright").joinpath("driver")
+    script = r"""
+const assert = require('node:assert/strict');
+const { pathToFileURL } = require('node:url');
+const { chromium } = require(process.argv[1]);
+(async () => {
+  const browser = await chromium.launch({ channel: 'chrome' });
+  try {
+    const page = await browser.newPage({ reducedMotion: 'reduce', offline:true });
+    const errors = [];
+    page.on('pageerror', e => errors.push(e.message));
+    await page.goto(pathToFileURL(process.argv[2]).href);
+    await page.evaluate(() => window.RN_PRE_WORKBENCH.whenReady());
+    const stage = () => page.locator('#reaction-graph');
+    const use = async (id, value) => {
+      await page.locator(id).selectOption(value);
+      await page.evaluate(() => window.RN_PRE_WORKBENCH.whenReady());
+    };
+    const camera = (yaw, pitch) => page.evaluate(([y,p]) => window.RN_PRE_WORKBENCH.setCamera(y,p), [yaw,pitch]);
+    const snapshot = () => stage().evaluate(svg => ({
+      nodes: [...svg.querySelectorAll('[data-node-id]')].map(x => [x.dataset.nodeId,x.getAttribute('transform')]).sort(),
+      widths: [...svg.querySelectorAll('[data-edge-key]')].map(x => [x.dataset.edgeKey,x.querySelector('[data-edge-base]')?.getAttribute('stroke-width')]).sort(),
+      percentages: [...svg.querySelectorAll('[data-edge-percent]')].map(x => x.textContent).sort(),
+    }));
+    const geometry = () => stage().evaluate(svg => {
+      const nodes = [...svg.querySelectorAll('[data-node-id]')].map(node => ({
+        id: node.dataset.nodeId,
+        x: node.transform.baseVal[0].matrix.e, y: node.transform.baseVal[0].matrix.f,
+        r: +node.querySelector('[data-species-orb]').getAttribute('r'),
+      }));
+      const labels = [...svg.querySelectorAll('[data-edge-percent]')].map(node => node.getBBox());
+      const overlap = labels.some((a, i) => labels.slice(i + 1).some(b =>
+        a.x < b.x + b.width && a.x + a.width > b.x && a.y < b.y + b.height && a.y + a.height > b.y));
+      const pierced = [...svg.querySelectorAll('[data-edge-key]')].flatMap(edge => {
+        const endpoints = edge.dataset.edgeKey.split('->');
+        const path = edge.querySelector('[data-edge-base]');
+        const length = path.getTotalLength();
+        const hits = new Set();
+        for (let i = 0; i <= 200; i++) {
+          const point = path.getPointAtLength(i * length / 200);
+          for (const node of nodes) {
+            if (!endpoints.includes(node.id) && Math.hypot(node.x - point.x, node.y - point.y) < node.r) hits.add(node.id);
+          }
+        }
+        return [...hits].map(id => [edge.dataset.edgeKey, id]);
+      });
+      const main = new Set(window.RN_PRE_OFFLINE.frames[window.RN_PRE_WORKBENCH.getScene().case_id][0].element_flux.primary_path.nodes);
+      const obstructed = nodes.some((a, i) => nodes.slice(i + 1).some(b =>
+        (main.has(a.id) || main.has(b.id)) && Math.hypot(a.x - b.x, a.y - b.y) < a.r + b.r));
+      return { pierced, overlap, obstructed };
+    });
+    await use('#view-mode','2d');
+    const plane = await snapshot();
+    await use('#view-mode','stage3d');
+    await camera(0,0);
+    assert.deepEqual((await snapshot()).nodes, plane.nodes);
+    await camera(-22,18);
+    assert.equal(await stage().getAttribute('data-stage3d'), 'branch');
+    assert.ok(await stage().locator('[data-stage-pillar]').count() > 5);
+    const branch = await snapshot();
+    for (const [yaw,pitch] of [[0,40],[-40,12]]) {
+      await camera(yaw,pitch);
+      const current = await snapshot();
+      assert.deepEqual(current.widths, branch.widths);
+      assert.deepEqual(current.percentages, branch.percentages);
+    }
+    await camera(-22,18);
+    await stage().locator('[data-node-id="CH3"] [data-species-orb]').click();
+    assert.equal(await page.evaluate(() => window.RN_PRE_WORKBENCH.getScene().stage.expanded_species), 'CH3');
+    assert.deepEqual((await snapshot()).widths, branch.widths);
+    assert.deepEqual((await snapshot()).percentages, branch.percentages);
+    await page.locator('#stage-controls summary').click();
+    await use('#stage-depth','condition');
+    const stack = await stage().evaluate(svg => {
+      const nodes = [...svg.querySelectorAll('[data-node-id="CH4"]')].map(x =>
+        [x.dataset.stageWorldX,x.dataset.stageWorldY,x.dataset.stageZ]);
+      const widths = [...svg.querySelectorAll('[data-edge-key="CH4->CH3"]')]
+        .sort((a,b) => +a.dataset.stageLayer - +b.dataset.stageLayer)
+        .map(x => +x.querySelector('[data-edge-base]').getAttribute('stroke-width'));
+      const data = window.RN_PRE_OFFLINE.frames;
+      const flux = ['psr-steady-T1300','psr-steady-T1700'].map(id => data[id][0].element_flux.edges
+        .find(edge => edge.src === 'CH4' && edge.dst === 'CH3').value);
+      return { nodes, widths, flux, links: svg.querySelectorAll('[data-stage-link]').length,
+        incorrectLinks: svg.querySelectorAll('[data-stage-link][marker-end], [data-stage-link][data-edge-percent]').length };
+    });
+    assert.equal(stack.nodes.length, 2);
+    assert.deepEqual(stack.nodes[0].slice(0,2), stack.nodes[1].slice(0,2));
+    assert.notEqual(stack.nodes[0][2], stack.nodes[1][2]);
+    assert.ok(Math.abs((stack.widths[0]-1.8)/(stack.widths[1]-1.8) - stack.flux[0]/stack.flux[1]) < .01);
+    assert.ok(stack.links > 5);
+    assert.equal(stack.incorrectLinks, 0);
+    await use('#stage-depth','element');
+    assert.equal(await stage().getAttribute('data-stage3d'), 'element');
+    assert.equal(await stage().locator('[data-stage-link][marker-end], [data-stage-link][data-edge-percent]').count(), 0);
+    await page.goto(pathToFileURL(process.argv[3]).href);
+    await page.evaluate(() => window.RN_PRE_WORKBENCH.whenReady());
+    assert.deepEqual(await geometry(), { pierced: [], overlap: false, obstructed: false }, 'default camera');
+    await stage().locator('[data-node-id="CH3"] [data-species-orb]').click();
+    assert.deepEqual(await geometry(), { pierced: [], overlap: false, obstructed: false }, 'expanded CH3');
+    assert.deepEqual(errors, []);
+  } finally {
+    await browser.close();
+  }
+})().catch(error => { console.error(error); process.exitCode = 1; });
+"""
+    steady = solve_psr()
+    steady_html = tmp_path / "branch.html"
+    export_html(steady, replace(default_scene(steady), view_mode="stage3d"), steady_html)
+    result = subprocess.run(
+        [str(driver.joinpath("node.exe" if os.name == "nt" else "node")), "-e", script,
+         str(driver.joinpath("package")), str(html), str(steady_html)],
+        capture_output=True, encoding="utf-8", errors="replace", timeout=100,
+    )
+    assert result.returncode == 0, result.stderr or result.stdout
+
+
+def test_sway_gif_has_40_frames_and_loop_continuity(tmp_path):
+    data = solve_psr()
+    scene = replace(default_scene(data), view_mode="stage3d", stage={"sway": True})
+    gif = export_scene(data, scene, tmp_path / "sway.gif", browser_channel="chrome", width=640, height=420,
+                       fps=10, duration_s=4)
+    with Image.open(gif) as image:
+        assert image.n_frames == 40 and image.info["loop"] == 0
+        def frame(index):
+            image.seek(index)
+            return np.array(image.convert("RGB"))
+        first, quarter, last = frame(0), frame(10), frame(39)
+        quarter_difference = np.count_nonzero(np.any(first != quarter, axis=-1))
+        assert quarter_difference > 500
+        assert np.count_nonzero(np.any(first != last, axis=-1)) < quarter_difference
+
+
+def test_default_gri30_branch_has_noncoplanar_nodes_and_camera_parallax(tmp_path):
+    from playwright.sync_api import sync_playwright
+
+    data = solve_psr()
+    scene = replace(default_scene(data), view_mode="stage3d")
+    html = tmp_path / "gri30-branch.html"
+    export_html(data, scene, html)
+    uri = html.as_uri()
+    with sync_playwright() as automation:
+        browser = automation.chromium.launch(channel="chrome")
+        context = browser.new_context(offline=True, reduced_motion="reduce")
+        page = context.new_page()
+        requests = []
+        errors = []
+        page.on("request", lambda request: requests.append(request.url))
+        page.on("pageerror", lambda error: errors.append(str(error)))
+        page.goto(uri)
+        page.evaluate("window.RN_PRE_WORKBENCH.whenReady()")
+        assert page.evaluate("navigator.onLine") is False
+        snapshot = """() => {
+          const svg = window.RN_PRE_WORKBENCH.getSvg();
+          return {
+            nodes: Object.fromEntries(Array.from(svg.querySelectorAll('[data-node-id]'), n => {
+              const matrix = n.transform.baseVal.getItem(0).matrix;
+              return [n.dataset.nodeId, { screen: [matrix.e, matrix.f],
+                world: [n.dataset.stageWorldX, n.dataset.stageWorldY, n.dataset.stageZ].map(Number) }];
+            })),
+            widths: Object.fromEntries(Array.from(svg.querySelectorAll('[data-edge-key]'), e =>
+              [e.dataset.edgeKey, +e.querySelector('[data-edge-base]').getAttribute('stroke-width')])),
+            percentages: Array.from(svg.querySelectorAll('[data-edge-percent]'), n => n.textContent).sort(),
+            banner: svg.querySelector('[data-condition-banner]').textContent,
+          };
+        }"""
+        graph = page.evaluate("""() => {
+          const scene = window.RN_PRE_WORKBENCH.getScene();
+          return window.RN_PRE_OFFLINE.frames[scene.case_id][scene.frame_index].element_flux;
+        }""")
+        stage = page.evaluate(snapshot)
+        assert "1500 K" in stage["banner"]
+        ids = sorted(stage["nodes"])
+        coordinates = np.array([stage["nodes"][key]["world"] for key in ids], dtype=float)
+        coordinates[:, :2] /= 108
+        centered = coordinates - coordinates.mean(axis=0)
+        singular_values = np.linalg.svd(centered, compute_uv=False)
+        assert singular_values[-1] > .05, (singular_values.tolist(), dict(zip(ids, coordinates[:, 2])))
+        main = set(graph["primary_path"]["nodes"])
+        depths = dict(zip(ids, coordinates[:, 2]))
+        branches = [depths[key] for key in ids if key not in main]
+        assert min(branches) < -.2 and max(branches) > .2
+        assert max(abs(depths[key]) for key in main) < min(-min(branches), max(branches))
+
+        stage_positions = np.array([stage["nodes"][key]["screen"] for key in ids])
+        page.locator("#stage-controls summary").click()
+        page.locator('[data-stage-camera="0,40"]').click()
+        top = page.evaluate(snapshot)
+        assert top["banner"] == stage["banner"]
+        assert top["widths"] == stage["widths"]
+        assert top["percentages"] == stage["percentages"]
+        assert [top["nodes"][key]["world"] for key in ids] == [stage["nodes"][key]["world"] for key in ids]
+        top_positions = np.array([top["nodes"][key]["screen"] for key in ids])
+        camera_movement = top_positions - stage_positions
+        # Remove camera motion of the corresponding z=0 points to isolate depth parallax.
+        planar_movement = page.evaluate("""points => points.map(point => {
+          const stage = window.RNStage3D.project(point, -22, 18);
+          const top = window.RNStage3D.project(point, 0, 40);
+          return [top.x - stage.x, top.y - stage.y];
+        })""", [{"x": item["world"][0], "y": item["world"][1], "z": 0}
+                 for item in (stage["nodes"][key] for key in ids)])
+        parallax = camera_movement - np.array(planar_movement)
+        assert np.max(np.linalg.norm(parallax, axis=1)) > 10
+        near = min(range(len(ids)), key=lambda index: depths[ids[index]])
+        far = max(range(len(ids)), key=lambda index: depths[ids[index]])
+        assert np.dot(parallax[near], parallax[far]) < 0
+
+        graph_bounds = page.locator("#reaction-graph").bounding_box()
+        x = graph_bounds["x"] + graph_bounds["width"] * .55
+        y = graph_bounds["y"] + graph_bounds["height"] * .20
+        page.mouse.move(x, y)
+        page.mouse.down()
+        page.mouse.move(x + 100, y - 40, steps=8)
+        page.mouse.up()
+        dragged = page.evaluate(snapshot)
+        assert dragged["nodes"][ids[near]]["screen"] != top["nodes"][ids[near]]["screen"]
+        assert dragged["widths"] == stage["widths"]
+        assert dragged["percentages"] == stage["percentages"]
+
+        page.locator('[data-stage-camera="0,0"]').click()
+        front = page.evaluate(snapshot)
+        page.locator("#view-mode").select_option("2d")
+        page.evaluate("window.RN_PRE_WORKBENCH.whenReady()")
+        flat = page.evaluate(snapshot)
+        assert front["banner"] == flat["banner"] == stage["banner"]
+        assert front["widths"] == flat["widths"] == stage["widths"]
+        assert front["percentages"] == flat["percentages"]
+        extract_percentage = re.compile(r"^\d+(?:\.\d+)?%")
+        assert sorted(extract_percentage.match(label)[0] for label in flat["percentages"]) == sorted(
+            extract_percentage.match(label)[0] for label in stage["percentages"]
+        )
+        assert front["nodes"].keys() == flat["nodes"].keys()
+        for key, node in front["nodes"].items():
+            assert np.linalg.norm(np.subtract(node["screen"], flat["nodes"][key]["screen"])) < 1
+        assert requests == [uri] and not errors
+        browser.close()

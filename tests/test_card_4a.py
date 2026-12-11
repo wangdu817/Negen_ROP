@@ -9,7 +9,7 @@ from urllib.request import Request, urlopen
 
 import pytest
 
-from rn_pre.schemas import Axis, Case, Dataset, Mechanism, Reaction, RateData, Source, Species
+from rn_pre.schemas import Axis, Case, Dataset, Mechanism, Reaction, RateData, Source, Species, write_dataset
 from rn_pre.solvers import solve_psr
 from rn_pre.web.__main__ import make_handler
 from rn_pre.web.workbench import Workbench
@@ -77,7 +77,16 @@ async function launch() {
     assert result.returncode == 0, result.stderr or result.stdout
 
 
-def test_preset_representative_and_local_json_endpoints(workbench_url):
+@pytest.fixture
+def local_dataset():
+    species = [Species("H", "H", {"H": 1}), Species("H2", "H2", {"H": 2})]
+    mechanism = Mechanism("Fixture", "test", species, [Reaction("r1", 1, "2 H => H2", {"H": 2}, {"H2": 1}, False)])
+    case = Case("run", "Imported", Axis("time", "s", [0, 1]), rates=RateData(net=[[1], [2]]))
+    metadata = {"offset": -0.0, "factor": 2.0, "run_number": 2**53 + 1}
+    return Dataset(Source("test", "Local JSON"), mechanism, [case], metadata=metadata)
+
+
+def test_preset_representative_and_local_json_endpoints(workbench_url, local_dataset):
     response = request(workbench_url, "api/preset", {"preset": "gri30_temp_sweep"})
     scene = response["default_scene"]
     assert scene["analysis_mode"] == "condition_sweep"
@@ -87,14 +96,42 @@ def test_preset_representative_and_local_json_endpoints(workbench_url):
     assert result["element_flux"]["element"] == "C"
     assert result["element_flux"]["case_id"] == "psr-steady-T1700"
 
-    species = [Species("H", "H", {"H": 1}), Species("H2", "H2", {"H": 2})]
-    mechanism = Mechanism("Fixture", "test", species, [Reaction("r1", 1, "2 H => H2", {"H": 2}, {"H2": 1}, False)])
-    case = Case("run", "Imported", Axis("time", "s", [0, 1]), rates=RateData(net=[[1], [2]]))
-    dataset = Dataset(Source("test", "Local JSON"), mechanism, [case])
-    imported = request(workbench_url, "api/import/json", {"dataset": dataset.to_dict()})
-    assert imported["dataset"]["fingerprint"] == dataset.fingerprint
+    imported = request(workbench_url, "api/import/json", {"dataset": local_dataset.to_dict()})
+    assert imported["dataset"]["fingerprint"] == local_dataset.fingerprint
     assert imported["default_scene"]["selected_element"] == "H"
-    assert request(workbench_url, "api/dataset")["fingerprint"] != dataset.fingerprint
+    assert request(workbench_url, "api/dataset")["fingerprint"] != local_dataset.fingerprint
+
+
+def test_browser_json_import_preserves_fingerprint_and_restores_legacy_scene(workbench_url, local_dataset, tmp_path):
+    dataset_path = tmp_path / "dataset.json"
+    write_dataset(local_dataset, dataset_path)
+    scene_path = tmp_path / "scene.json"
+    scene_path.write_text(json.dumps({
+        "schema_version": local_dataset.schema_version,
+        "dataset_fingerprint": local_dataset.fingerprint,
+        "case_id": "run",
+        "id": "saved-scene",
+        "analysis_mode": "time_series",
+        "selected_element": "H",
+    }), encoding="utf-8")
+
+    run_browser(workbench_url, r"""
+    const [datasetPath, scenePath, fingerprint] = process.argv.slice(3);
+    const importing = page.waitForResponse(response => response.url().endsWith('/api/import/json'));
+    await page.locator('#dataset-file').setInputFiles(datasetPath);
+    assert.ok((await importing).ok());
+    await page.waitForFunction(() => window.RN_PRE_WORKBENCH.getScene().case_id === 'run');
+    await ready();
+    const getScene = () => page.evaluate(() => window.RN_PRE_WORKBENCH.getScene());
+    assert.equal((await getScene()).dataset_fingerprint, fingerprint);
+
+    await page.locator('#scene-file').setInputFiles(scenePath);
+    await page.waitForFunction(() => window.RN_PRE_WORKBENCH.getScene().id === 'saved-scene');
+    await ready();
+    const scene = await getScene();
+    assert.equal(scene.dataset_fingerprint, fingerprint);
+    assert.equal(scene.playback_mode, 'flow');
+""", str(dataset_path), str(scene_path), local_dataset.fingerprint)
 
 
 def test_upload_chemkin_pair_preserves_source_names_and_trajectory(workbench_url, tmp_path, gas_out):
@@ -122,7 +159,11 @@ def test_browser_steady_sweep_and_raw_time_are_separate(workbench_url):
     assert.equal(initial.selected_element, 'C');
     assert.equal(await page.locator('#reaction-graph').getAttribute('data-graph'), 'element');
     assert.ok(await page.locator('#reaction-graph [data-edge-key]').count() > 0);
-    assert.ok(await page.locator('#allocation-coverage').isVisible());
+    await page.locator('#evidence-toggle').click();
+    assert.equal(await page.locator('.method-audit').getAttribute('open'), null);
+    await page.locator('.method-audit summary').click();
+    assert.match(await page.locator('#unallocated-context').innerText(), /唯一分配覆盖率/);
+    await page.locator('#evidence-toggle').click();
 
     await page.locator('#dataset-source').selectOption('gri30_temp_sweep');
     await page.waitForFunction(() => window.RN_PRE_WORKBENCH.getScene().analysis_mode === 'condition_sweep');
@@ -138,7 +179,7 @@ def test_browser_steady_sweep_and_raw_time_are_separate(workbench_url):
       layouts.push(await page.locator('#reaction-graph').evaluate(svg => ({
         methane: svg.querySelector('[data-node-id="CH4"]').getAttribute('transform'),
         carbonDioxide: svg.querySelector('[data-node-id="CO2"]').getAttribute('transform'),
-        scale: [...svg.querySelectorAll('text')].find(text => text.textContent.includes('F_max')).textContent,
+        scale: [...svg.querySelectorAll('[data-scale-label]')].map(text => text.textContent),
       })));
     }
     assert.deepEqual(layouts[0], layouts[1]);

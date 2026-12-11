@@ -104,11 +104,13 @@ def _reject_constant(value):
     raise ValueError(f"{value} is not valid JSON")
 
 
+def parse_json(document):
+    return json.loads(document, object_pairs_hook=_reject_duplicate_keys, parse_constant=_reject_constant)
+
+
 def read_json(path):
     with Path(path).open(encoding="utf-8") as stream:
-        result = json.load(
-            stream, object_pairs_hook=_reject_duplicate_keys, parse_constant=_reject_constant,
-        )
+        result = parse_json(stream.read())
     if not isinstance(result, dict):
         raise ValueError("Document must be a JSON object")
     return result

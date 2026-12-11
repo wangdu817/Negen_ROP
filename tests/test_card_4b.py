@@ -10,7 +10,7 @@ def test_flow_edge_opens_evidence_and_keeps_prefilter_denominator(workbench_url)
     const panel = page.locator('#evidence-content');
     assert.equal(await panel.isVisible(), false);
     assert.equal(await page.locator('#evidence-toggle').getAttribute('aria-expanded'), 'false');
-    assert.ok(await page.locator('#collapsed-coverage').isVisible());
+    assert.equal(await page.locator('.method-audit').isVisible(), false);
     assert.ok(!(await graph.locator('text').allTextContents()).some(text => /^#\d+/.test(text)));
     if (capture) await page.screenshot({ path: capture + '/steady.png' });
 
@@ -23,7 +23,7 @@ def test_flow_edge_opens_evidence_and_keeps_prefilter_denominator(workbench_url)
     assert.equal(await page.locator('#evidence-toggle').getAttribute('aria-expanded'), 'true');
     assert.match(await page.locator('#inspector').innerText(), /边总通量/);
     assert.match(await page.locator('#inspector').innerText(), /CO → CO2/);
-    assert.match(await page.locator('#edge-reactions li').first().innerText(), /#99.*CO \+ OH/s);
+    assert.match(await page.locator('#edge-reactions li').first().innerText(), /CO \+ OH.*#99/s);
     const total = await page.locator('#edge-outflow').innerText();
     assert.ok(total.length > 0);
     if (capture) await page.screenshot({ path: capture + '/co-co2-evidence.png' });

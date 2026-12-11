@@ -44,7 +44,7 @@ const { pathToFileURL } = require('node:url');
 
 async function launch() {
   const errors = [];
-  for (const channel of [undefined, 'chrome', 'msedge']) {
+  for (const channel of ['chrome', undefined, 'msedge']) {
     try {
       return await chromium.launch({ channel, headless: true, timeout: 8000 });
     } catch (error) {
@@ -65,15 +65,13 @@ async function launch() {
     assert.equal(await page.locator('#reaction-graph .graph-node.reaction').count(), 0);
     const texts = await page.locator('#reaction-graph text').allTextContents();
     assert.ok(texts.length > 0 && texts.every(text => !/^#\d+/.test(text)));
-    assert.ok(texts.includes('实线 = 严格元素通量'));
-    assert.ok(texts.includes('虚线 = 组成匹配估算'));
-    assert.ok(texts.some(text => text.includes('F_min') && text.includes('F_max') && text.includes('kmol-C/')));
-    const strictBase = page.locator('#reaction-graph [data-edge-basis="unique"]').first();
-    const estimatedBase = page.locator('#reaction-graph [data-edge-basis="estimated"]').first();
-    assert.equal(await strictBase.getAttribute('stroke-dasharray'), null);
-    assert.equal(await estimatedBase.getAttribute('stroke-dasharray'), '8 6');
+    assert.ok(texts.every(text => !/实线 =|虚线 =|F_min|F_max/.test(text)));
+    assert.equal(await page.locator('#reaction-graph [data-scale-sample]').count(), 3);
+    const base = await page.locator('#reaction-graph [data-edge-base]').evaluateAll(paths =>
+      paths.map(path => path.getAttribute('stroke-dasharray')));
+    assert.ok(base.length > 0 && base.every(dash => dash === null));
     assert.equal(await page.locator('#reaction-graph path[marker-end]').count(), 0);
-    assert.ok(await page.locator('#reaction-graph [data-companion-badge]:visible').count() <= 6);
+    assert.ok(await page.locator('#reaction-graph [data-edge-percent]').count() > 0);
 
     const takeSnapshot = phase => page.evaluate(async value => {
       const controller = window.RN_PRE_WORKBENCH;
@@ -83,6 +81,7 @@ async function launch() {
         nodes: [...svg.querySelectorAll('.graph-node.species')].map(node => node.getAttribute('transform')),
         text: [...svg.querySelectorAll('text')].map(node => node.textContent),
         offsets: [...svg.querySelectorAll('[data-flow-pulse]')].map(node => node.getAttribute('stroke-dashoffset')),
+        periods: [...svg.querySelectorAll('[data-flow-pulse]')].map(node => Number(node.getAttribute('data-flow-period'))),
         scene: controller.getScene(),
       };
     }, phase);
@@ -90,7 +89,8 @@ async function launch() {
     await page.evaluate(() => { window.existingNode = document.querySelector('#reaction-graph .graph-node.species'); });
     const second = await takeSnapshot(1.25);
     assert.ok(first.offsets.length > 0 && first.offsets.every(value => value === '0'));
-    assert.ok(second.offsets.length === first.offsets.length && second.offsets.every(value => value === '-9'));
+    assert.deepEqual(second.periods, first.periods);
+    assert.ok(second.offsets.length === first.offsets.length && second.offsets.every((value, i) => Number(value) === -second.periods[i] / 4));
     assert.deepEqual(second.nodes, first.nodes);
     assert.deepEqual(second.text, first.text);
     assert.deepEqual(second.scene, first.scene);
@@ -115,8 +115,13 @@ async function launch() {
     });
     assert.deepEqual(zero, { pulses: 0, arrows: 1, selected: zero.expected, expected: zero.expected });
     await page.emulateMedia({ reducedMotion: 'no-preference' });
-    await page.locator('#play').click();
-    await page.waitForFunction(() => !['0', '-9'].includes(document.querySelector('#reaction-graph [data-flow-pulse]').getAttribute('stroke-dashoffset')));
+    const play = page.locator('#play');
+    await play.click({ timeout: 5000 });
+    await page.waitForFunction(() => {
+      const pulse = document.querySelector('#reaction-graph [data-flow-pulse]');
+      const offset = Number(pulse.getAttribute('stroke-dashoffset'));
+      return offset !== 0 && offset !== -Number(pulse.getAttribute('data-flow-period')) / 4;
+    }, null, { timeout: 5000 });
     await page.locator('#play').click();
     assert.equal(await page.locator('#reaction-graph [data-flow-pulse]').first().getAttribute('stroke-dashoffset'), '0');
     assert.deepEqual(errors, []);

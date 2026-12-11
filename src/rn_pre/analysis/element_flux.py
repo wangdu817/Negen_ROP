@@ -2,8 +2,9 @@
 
 from collections import Counter, defaultdict, deque
 from dataclasses import dataclass, replace
-from math import fsum, isclose, isfinite
-from typing import Literal, Sequence
+from heapq import heappop, heappush
+from math import fsum, isclose, isfinite, log
+from typing import Literal, Mapping, Sequence
 
 from rn_pre.schemas import AllocationMethod, Dataset
 
@@ -44,6 +45,18 @@ class UnallocatedReaction:
 
 
 @dataclass(frozen=True)
+class PrimaryPathResult:
+    start_species: str
+    end_species: str
+    found: bool
+    nodes: tuple[str, ...]
+    edge_keys: tuple[str, ...]
+    step_shares: tuple[float, ...]
+    min_required_species: int | None = None
+    diagnostic: str | None = None
+
+
+@dataclass(frozen=True)
 class ElementFluxGraph:
     case_id: str
     element: str
@@ -59,6 +72,46 @@ class ElementFluxGraph:
     display_coverage: float
     top_unallocated: tuple[UnallocatedReaction, ...]
     diagnostics: tuple[str, ...]
+    primary_path: PrimaryPathResult | None = None
+    fuel_element_consumption: float = 0.0
+    species_throughput: tuple[tuple[str, float], ...] = ()
+
+
+def find_primary_path(
+    all_edges: Mapping[tuple[str, str], ElementFluxEdge],
+    start_species: str,
+    end_species: str,
+) -> PrimaryPathResult:
+    """Find the heaviest chain of local prefilter outflow shares in a directed graph."""
+    outgoing = defaultdict(list)
+    for edge in all_edges.values():
+        if edge.value > 0 and edge.src != edge.dst:
+            if not 0 <= edge.share_of_src_out <= 1:
+                raise ValueError("主路径的筛前出流比例须在 0–1 之间")
+            outgoing[edge.src].append((edge.dst, -log(max(1e-12, edge.share_of_src_out))))
+
+    start = (0.0, 0, (start_species,))
+    queue, best = [start], {start_species: start}
+    while queue:
+        cost, hops, nodes = heappop(queue)
+        node = nodes[-1]
+        if (cost, hops, nodes) != best[node]:
+            continue
+        if node == end_species:
+            pairs = tuple(zip(nodes, nodes[1:]))
+            return PrimaryPathResult(
+                start_species, end_species, True, nodes,
+                tuple(f"{src}->{dst}" for src, dst in pairs),
+                tuple(all_edges[pair].share_of_src_out for pair in pairs),
+            )
+        for neighbor, step in outgoing[node]:
+            candidate = (cost + step, hops + 1, (*nodes, neighbor))
+            if neighbor not in best or candidate < best[neighbor]:
+                best[neighbor] = candidate
+                heappush(queue, candidate)
+
+    diagnostic = f"完整元素图中 {start_species} 至 {end_species} 无有向通量路径"
+    return PrimaryPathResult(start_species, end_species, False, (), (), (), diagnostic=diagnostic)
 
 
 def _proportional(supply, demand):
@@ -169,8 +222,9 @@ def _path(edges, src, dst, selected_nodes, chosen, species_budget, edge_budget):
     return None
 
 
-def _select(edges, anchors, sources, end, max_species, max_edges, diagnostics):
-    nodes, chosen = set(anchors), {}
+def _select(edges, anchors, sources, end, max_species, max_edges, diagnostics, preferred):
+    chosen = {(edge.src, edge.dst): edge for edge in preferred}
+    nodes = set(anchors) | {name for pair in chosen for name in pair}
     ordered = sorted(edges, key=lambda edge: (-edge.value, edge.src, edge.dst))
     if end in nodes:
         outgoing = defaultdict(list)
@@ -178,6 +232,8 @@ def _select(edges, anchors, sources, end, max_species, max_edges, diagnostics):
             outgoing[edge.src].append(edge)
         for source in sources:
             if source == end or source not in nodes:
+                continue
+            if preferred and source == preferred[0].src:
                 continue
             path = _path(outgoing, source, end, nodes, chosen, max_species - len(nodes), max_edges - len(chosen))
             if path is None:
@@ -207,6 +263,7 @@ def compute_element_flux(
     source_species: Sequence[str] = (),
     end_species: str | None = None,
     focus_species: str | None = None,
+    pinned_species: Sequence[str] = (),
     max_species: int = 12,
     max_edges: int = 24,
     threshold: float = 0.0,
@@ -238,12 +295,16 @@ def compute_element_flux(
     ):
         accounting = "net"
         diagnostics.append("缺少完整可用的正逆反应速率，已切换为净贡献口径")
-    anchors = tuple(dict.fromkeys(name for name in (*source_species, end_species, focus_species) if name is not None))
+    required = tuple(name for name in (*source_species, end_species, *pinned_species) if name is not None)
+    anchors = tuple(dict.fromkeys(name for name in (*required, focus_species) if name is not None))
     candidates = set(candidate_species) if candidate_species is not None else None
     unknown = (set(anchors) | (candidates or set())) - species.keys()
     if unknown:
         raise ValueError(f"机理中不存在物种：{', '.join(sorted(unknown))}")
     anchors = tuple(name for name in anchors if name in amounts)
+    required_count = len(set(required) & amounts.keys())
+    if any(name in amounts for name in pinned_species) and required_count > max_species:
+        raise ValueError(f"保留起点、终点和保护物种至少需要 {required_count} 个物种，当前上限为 {max_species}")
     if len(anchors) > max_species:
         diagnostics.append("物种上限小于含目标元素的锚点数，部分锚点无法显示")
         anchors = anchors[:max_species]
@@ -298,15 +359,31 @@ def compute_element_flux(
         inbound[pair[1]] += edge.value
         outbound[pair[0]] += edge.value
         strict_out[pair[0]] += edge.strict_value
+    shown = {pair: replace(edge, share_of_src_out=edge.value / outbound[edge.src]) for pair, edge in shown.items()}
+    primary_path, preferred = None, ()
+    if source_species and end_species is not None:
+        primary_path = find_primary_path(shown, source_species[0], end_species)
+        if primary_path.found:
+            species_needed = len(set(anchors) | set(primary_path.nodes))
+            edge_count = len(primary_path.edge_keys)
+            if species_needed > max_species:
+                diagnostic = f"起点至终点主路径至少需要 {species_needed} 个物种，当前上限为 {max_species}"
+                primary_path = replace(primary_path, min_required_species=species_needed, diagnostic=diagnostic)
+            elif edge_count > max_edges:
+                diagnostic = f"起点至终点主路径至少需要 {edge_count} 条连线，当前上限为 {max_edges}"
+                primary_path = replace(primary_path, diagnostic=diagnostic)
+            else:
+                preferred = tuple(shown[pair] for pair in zip(primary_path.nodes, primary_path.nodes[1:]))
+        if primary_path.diagnostic:
+            diagnostics.append(primary_path.diagnostic)
     allowed = (candidates | set(anchors)) if candidates is not None else None
-    available = []
-    for pair, edge in shown.items():
-        share = edge.value / outbound[edge.src]
-        if (share if threshold_mode == "relative" else edge.value) < threshold:
-            continue
-        if allowed is None or set(pair) <= allowed:
-            available.append(replace(edge, share_of_src_out=share))
-    selected, visible = _select(available, anchors, source_species, end_species, max_species, max_edges, diagnostics)
+    available = [edge for pair, edge in shown.items()
+                 if (edge.share_of_src_out if threshold_mode == "relative" else edge.value) >= threshold
+                 and (allowed is None or set(pair) <= allowed)]
+    selected, visible = _select(available, anchors, source_species, end_species, max_species, max_edges, diagnostics, preferred)
+    throughput = [(name, inbound.get(name, 0.0) + outbound.get(name, 0.0)) for name in inbound.keys() | outbound.keys()]
+    throughput.sort(key=lambda item: (-item[1], item[0]))
+    fuel_outflow = fsum(outbound.get(name, 0.0) for name in dict.fromkeys(source_species) if name in amounts)
     nodes = tuple({
         "id": name, "label": item.name, "composition": dict(item.composition),
         "total_in": inbound[name], "total_out": outbound[name], "strict_out": strict_out[name],
@@ -316,6 +393,7 @@ def compute_element_flux(
         rep.case_id, element, accounting, estimation_method if include_estimated else "strict", unit, nodes, selected,
         total, strict_total, unallocated_total, strict_total / total if total else 1.0,
         fsum(edge.value for edge in selected) / eligible if eligible else 1.0, top, tuple(diagnostics),
+        primary_path=primary_path, fuel_element_consumption=fuel_outflow, species_throughput=tuple(throughput),
     )
 
 
