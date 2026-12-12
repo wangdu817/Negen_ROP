@@ -1,5 +1,6 @@
 /* Render the same offline workbench used for file:// playback. */
 const { readFile, writeFile } = require("node:fs/promises");
+const { dirname, join } = require("node:path");
 const { pathToFileURL } = require("node:url");
 
 const SVG_NS = "http://www.w3.org/2000/svg";
@@ -80,6 +81,22 @@ async function launchBrowser(playwright, requested) {
   throw new Error(`Install Chromium with 'python -m playwright install chromium'. ${attempts.join("; ")}`);
 }
 
+async function stageCascadeFrames(workbench, opening, fps) {
+  const duration = await workbench.evaluate(() => window.RN_PRE_WORKBENCH.getStageCascadeDurationMs());
+  const count = Math.max(1, Math.round((duration ?? 6000) * fps / 1000));
+  const directory = dirname(opening.path);
+  return Array.from({ length: count }, (_, index) => {
+    const phase = index / count;
+    const camera = opening.camera && [opening.camera[0] + 10 * Math.sin(2 * Math.PI * phase), opening.camera[1]];
+    return {
+      ...opening,
+      phase,
+      camera,
+      path: join(directory, `frame-${String(index).padStart(5, "0")}.png`),
+    };
+  });
+}
+
 async function render(playwright, settings) {
   const browser = await launchBrowser(playwright, settings.browser_channel);
   try {
@@ -111,8 +128,10 @@ async function render(playwright, settings) {
       if (chapter.story_id !== null) {
         await workbench.evaluate(id => window.RN_PRE_WORKBENCH.setStory(id), chapter.story_id);
       }
+      const frames = settings.stage_cascade_fps ? await stageCascadeFrames(workbench, chapter.frames[0], settings.stage_cascade_fps)
+        : chapter.frames;
       let currentFrame = null;
-      for (const frame of chapter.frames) {
+      for (const frame of frames) {
         if (frame.index !== null && frame.index !== currentFrame) {
           await workbench.evaluate(index => window.RN_PRE_WORKBENCH.setFrame(index), frame.index);
           currentFrame = frame.index;

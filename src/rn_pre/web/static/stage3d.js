@@ -273,65 +273,195 @@
     return [...left].filter(([id]) => right.has(id)).map(([id, row]) => ({ id, a: row.key, b: right.get(id).key }));
   }
 
+  const cascadeRevealEnd = .75;
+  const compareIds = (a, b) => a < b ? -1 : Number(a > b);
+
+  function planCascade(graph, sources) {
+    const ids = new Set(graph.nodes.map(({ id }) => id));
+    const seeds = [...new Set(sources.filter(id => ids.has(id)))];
+    const edges = graph.edges.filter(({ src, dst, value }) => value > 0 && src !== dst && ids.has(src) && ids.has(dst))
+      .map(edge => ({ ...edge, id: key(edge.src, edge.dst) }))
+      .sort((a, b) => b.value - a.value || compareIds(a.id, b.id));
+    const byId = new Map(edges.map(edge => [edge.id, edge]));
+    const primary = graph.primary_path?.found ? graph.primary_path.nodes ?? [] : [];
+    const stem = [];
+    if (seeds.includes(primary[0])) {
+      for (const [i, source] of primary.slice(0, -1).entries()) {
+        const edge = byId.get(key(source, primary[i + 1]));
+        if (!edge) break;
+        stem.push(edge);
+      }
+    }
+    // The visible main route introduces its own targets, even when a larger flow can reach them sooner.
+    const reserved = new Set(stem.map(edge => edge.dst));
+    const levels = new Map(seeds.map(id => [id, 0]));
+    const arrivals = new Map(), edgeLevels = new Map();
+    const steps = [{ edges: [], roots: seeds, disconnected: false }];
+    const waveSize = limit(Math.ceil(ids.size / 8), 1, 3);
+    let disconnected = false;
+
+    function append(wave, roots = []) {
+      if (!wave.length && !roots.length) return;
+      const step = steps.length;
+      steps.push({ edges: wave.map(edge => edge.id), roots, disconnected });
+      for (const id of roots) levels.set(id, step);
+      for (const { id, dst } of wave) {
+        edgeLevels.set(id, step);
+        if (levels.has(dst)) continue;
+        levels.set(dst, step);
+        arrivals.set(dst, id);
+      }
+    }
+
+    function branchWave(before = steps.length) {
+      const wave = [], targets = new Set();
+      for (const edge of edges) {
+        if (!(levels.get(edge.src) < before) || levels.has(edge.dst) || reserved.has(edge.dst) || targets.has(edge.dst)) continue;
+        wave.push(edge);
+        targets.add(edge.dst);
+        if (wave.length === waveSize) break;
+      }
+      return wave;
+    }
+
+    function completeVisibleConnections() {
+      for (let wave = branchWave(); wave.length; wave = branchWave()) append(wave);
+      const remaining = edges.filter(edge => !edgeLevels.has(edge.id) && levels.has(edge.src) && levels.has(edge.dst));
+      const batch = Math.min(3, waveSize + 1);
+      for (let i = 0; i < remaining.length; i += batch) append(remaining.slice(i, i + batch));
+    }
+
+    for (const [i, edge] of stem.entries()) {
+      const before = steps.length;
+      append([edge]);
+      if (i > 0) append(branchWave(before));
+    }
+    completeVisibleConnections();
+    const connectedCount = steps.length;
+    disconnected = true;
+    while (levels.size < ids.size) {
+      const pending = [...ids].filter(id => !levels.has(id)).sort(compareIds);
+      const incoming = new Set(edges.filter(edge => !levels.has(edge.src)).map(edge => edge.dst));
+      const roots = pending.filter(id => !incoming.has(id));
+      // A directed cycle may have no zero-indegree entry. Use a stable representative, then follow only real edges.
+      append([], roots.length ? roots.slice(0, waveSize) : pending.slice(0, 1));
+      completeVisibleConnections();
+    }
+    return { levels, arrivals, edgeLevels, steps, connectedCount };
+  }
+
   function buildCascade(layers, sourceIds) {
-    let lastReached = -1;
-    const layerOrders = layers.map(({ graph, sources = sourceIds ?? [graph.primary_path?.start_species] }) => {
-      const outgoing = new Map(graph.nodes.map(({ id }) => [id, []]));
-      for (const { src, dst, value } of graph.edges) {
-        if (value > 0 && outgoing.has(src) && outgoing.has(dst)) outgoing.get(src).push(dst);
+    const plans = layers.map(({ graph, sources = sourceIds ?? [graph.primary_path?.start_species] }) => planCascade(graph, sources));
+    const firstDisconnected = Math.max(1, ...plans.map(plan => plan.connectedCount));
+    for (const { steps, levels, edgeLevels, connectedCount } of plans) {
+      const delay = firstDisconnected - connectedCount;
+      if (!delay || steps.length === connectedCount) continue;
+      const waiting = Array.from({ length: delay }, () => ({ edges: [], roots: [], disconnected: false }));
+      steps.splice(connectedCount, 0, ...waiting);
+      for (const scheduled of [levels, edgeLevels]) {
+        for (const [id, step] of scheduled) if (step >= connectedCount) scheduled.set(id, step + delay);
       }
-      const queue = [...new Set(sources.filter(id => outgoing.has(id)))];
-      const levels = new Map(queue.map(id => [id, 0]));
-      for (const id of queue) {
-        const level = levels.get(id);
-        lastReached = Math.max(lastReached, level);
-        for (const next of outgoing.get(id)) {
-          if (levels.has(next)) continue;
-          levels.set(next, level + 1);
-          queue.push(next);
-        }
-      }
-      return { levels, ids: outgoing.keys(), unreachable: outgoing.size !== levels.size };
-    });
-    const last = lastReached + Number(layerOrders.some(order => order.unreachable));
-    const levels = layerOrders.map(({ levels, ids }) => {
-      for (const id of ids) if (!levels.has(id)) levels.set(id, last);
-      return levels;
-    });
-    return { levels, count: Math.max(1, last + 1) };
+    }
+    const count = Math.max(1, ...plans.map(plan => plan.steps.length));
+    return { count, levels: plans.map(plan => plan.levels), plans, firstDisconnected };
   }
 
   function cascadeFrame(value, count, reducedMotion = false) {
     const phase = ((value % 1) + 1) % 1;
-    const position = phase / (.75 / count);
+    const position = phase / (cascadeRevealEnd / count);
     const step = Math.min(count - 1, Math.floor(position));
-    const mix = reducedMotion || step === 0 ? 1 : limit((position - step) / .35, 0, 1);
-    return { phase, step, mix, progress: (step + mix) / count, reducedMotion };
+    const fraction = reducedMotion ? 1 : limit(position - step, 0, 1);
+    const progress = (step + (step === 0 ? 1 : fraction)) / count;
+    return { phase, step, fraction, progress, reducedMotion };
+  }
+
+  function cascadeStepPhase(index, count) {
+    return index === null ? .95 : (limit(index, 0, count - 1) + .96) * cascadeRevealEnd / count;
   }
 
   const stageFrames = new WeakMap();
 
+  function revealProgress(frame, { step, start = 0, end = 0 }) {
+    if (frame.step === step && end > start) return limit((frame.fraction - start) / (end - start), 0, 1);
+    return Number(frame.step >= step);
+  }
+
+  function updateRibbon(row, frame) {
+    const progress = revealProgress(frame, row.schedule);
+    const moving = progress > 0 && progress < 1;
+    if (row.progress !== progress) {
+      const { group, tube, geometry, maskPath, arrow, tip } = row;
+      group.dataset.cascadeEdgeProgress = String(progress);
+      group.style.display = progress > 0 ? "" : "none";
+      group.style.pointerEvents = progress === 1 ? "" : "none";
+      group.setAttribute("tabindex", progress === 1 ? 0 : -1);
+      arrow.style.display = progress === 1 ? "" : "none";
+      tip.style.display = moving ? "" : "none";
+      if (moving) {
+        row.length ??= geometry.getTotalLength();
+        const distance = row.length * progress;
+        maskPath.setAttribute("stroke-dasharray", `${distance} ${row.length + 1}`);
+        tube.setAttribute("mask", `url(#${group.dataset.cascadeMaskId})`);
+        const point = geometry.getPointAtLength(distance);
+        const before = geometry.getPointAtLength(Math.max(0, distance - 1));
+        const after = geometry.getPointAtLength(Math.min(row.length, distance + 1));
+        const angle = Math.atan2(after.y - before.y, after.x - before.x) * 180 / Math.PI;
+        tip.setAttribute("transform", `translate(${point.x} ${point.y}) rotate(${angle})`);
+        tip.setAttribute("opacity", Math.min(1, distance / 8));
+      } else tube.removeAttribute("mask");
+      row.progress = progress;
+    }
+    const afterArrival = progress === 1 && frame.step === row.schedule.step && !frame.reducedMotion;
+    const afterglow = Math.min(.16, 1 - row.schedule.end);
+    const emphasis = moving ? .34 : afterArrival ? .34 * limit(1 - (frame.fraction - row.schedule.end) / afterglow, 0, 1) : 0;
+    if (row.emphasis !== emphasis) {
+      row.accent.setAttribute("opacity", emphasis);
+      row.emphasis = emphasis;
+    }
+  }
+
   function updatePhase(svg, phase, reducedMotion) {
     const state = stageFrames.get(svg);
     if (!state) return;
-    const { badge, count, backdrop, groups } = state;
+    const { badge, count, backdrop, tracks, ribbons, disconnectedNote, firstDisconnected } = state;
     const frame = badge ? cascadeFrame(phase, count, reducedMotion) : { phase, progress: 1, reducedMotion };
     window.ReactionMap.stagePresentation.updateBackground?.(backdrop, frame);
     if (!badge) return;
     if (state.step !== frame.step) {
       badge.textContent = `第 ${frame.step + 1}/${count} 层 · 叙事顺序，非物理时间`;
+      badge.dataset.cascadeCurrentStep = frame.step;
+      if (disconnectedNote) disconnectedNote.style.display = frame.step >= firstDisconnected ? "" : "none";
     }
-    for (const [level, group] of groups.entries()) {
-      const alpha = level < frame.step ? 1 : level === frame.step ? frame.mix : 0;
-      if (group.alpha === alpha) continue;
-      group.alpha = alpha;
-      for (const { element, tabIndex, opacity } of group.elements) {
-        element.style.display = alpha > 0 ? "" : "none";
-        element.style.opacity = alpha > 0 && alpha < 1 ? opacity * alpha : "";
-        if (tabIndex !== null) element.setAttribute("tabindex", alpha > 0 ? tabIndex : -1);
+    for (const row of ribbons) updateRibbon(row, frame);
+    for (const track of tracks) {
+      const visible = track.schedules.every(schedule => revealProgress(frame, schedule) === 1);
+      if (track.visible === visible) continue;
+      track.visible = visible;
+      for (const { element, tabIndex } of track.elements) {
+        element.style.display = visible ? "" : "none";
+        if (tabIndex !== null) element.setAttribute("tabindex", visible ? tabIndex : -1);
       }
     }
     state.step = frame.step;
+  }
+
+  function prepareRibbon(el, defs, group, tube, arrow, accent, d, width, palette, maskId, schedule) {
+    const mask = el("mask", { id: maskId, maskUnits: "userSpaceOnUse", x: 0, y: 0, width: WIDTH, height: HEIGHT });
+    const maskPath = el("path", {
+      d, fill: "none", stroke: "white", "stroke-width": width + 14,
+      "stroke-linejoin": "round", "data-stage-cascade-mask": maskId,
+    });
+    mask.append(maskPath);
+    defs.append(mask);
+    const tip = el("path", {
+      d: "M-9 -4.5 L3.5 0 L-9 4.5 L-6 0Z", fill: palette.light ? palette.primary : "#fff3da",
+      stroke: palette.light ? palette.bg : palette.outline, "stroke-width": 1.5, "stroke-linejoin": "round", "paint-order": "stroke",
+      "data-stage-cascade-tip": "", "pointer-events": "none",
+    });
+    group.append(tip);
+    group.dataset.cascadeMaskId = maskId;
+    group.dataset.cascadeEdgeStep = schedule.step;
+    return { group, tube, arrow, accent, tip, maskPath, schedule, geometry: tube.querySelector("[data-edge-base]") };
   }
 
   function render(svg, layers, options) {
@@ -350,17 +480,18 @@
     const selection = scene.selection ?? {};
     const sources = selection.source_species?.length ? selection.source_species
       : selection.start_species ? [selection.start_species] : undefined;
-    const cascade = options.cascade ? buildCascade(layers, sources) : null;
+    const cascade = options.cascade ? buildCascade(layers.map((layer, index) => ({
+      ...layer, graph: { ...layer.graph, nodes: [...placements[index].values()].map(({ node }) => node) },
+    })), sources) : null;
     const count = cascade?.count ?? 1;
-    const revealGroups = Array.from({ length: count }, () => ({ elements: [] }));
-    const nodeStep = (index, id) => cascade?.levels[index].get(id) ?? 0;
-    const edgeStep = (index, edge) => Math.max(nodeStep(index, edge.src), nodeStep(index, edge.dst));
-    const track = (level, ...elements) => {
-      if (!cascade) return;
-      for (const element of elements) {
-        revealGroups[level].elements.push({ element, tabIndex: element.getAttribute("tabindex"),
-          opacity: Number(element.getAttribute("opacity") ?? 1) });
-      }
+    const tracks = [], ribbons = [];
+    const edgeSchedules = cascade?.plans.map(plan => new Map(plan.steps.flatMap(({ edges }, step) =>
+      edges.map((id, order) => [id, { step, start: .14 * order, end: .58 + .14 * order }]))));
+    const edgeSchedule = (index, id) => edgeSchedules?.[index].get(id);
+    const nodeSchedule = (index, id) => edgeSchedule(index, cascade?.plans[index].arrivals.get(id))
+      ?? { step: cascade?.levels[index].get(id) ?? 0 };
+    const track = (schedules, ...elements) => {
+      if (cascade) tracks.push({ schedules, elements: elements.map(element => ({ element, tabIndex: element.getAttribute("tabindex") })) });
     };
     const ribbonPhase = cascade ? (phase * 3) % 1 : phase;
     const scale = r.computeSharedScale(shared, {
@@ -453,7 +584,9 @@
         label.setAttribute("transform", group.getAttribute("transform"));
         label.setAttribute("data-stage-node-label", id);
         labels.append(label);
-        track(nodeStep(index, id), group, label, shadow, pillar);
+        const schedule = nodeSchedule(index, id);
+        if (cascade) group.dataset.cascadeNodeStep = schedule.step;
+        track([schedule], group, label, shadow, pillar);
         const action = () => {
           if (group.style.display !== "none") options.onSpeciesSelect?.(id, index);
         };
@@ -464,7 +597,7 @@
         boxes.push({ x: screen.x, y: screen.y + radius + 12, width: 45, height: 14, id, index });
       }
       for (const [edgeIndex, edge] of layerGraph.edges.entries()) {
-        if (!(edge.value > 0)) continue;
+        if (!(edge.value > 0) || edge.src === edge.dst) continue;
         const a = points.get(edge.src), b = points.get(edge.dst);
         if (!a || !b) continue;
         const identifier = key(edge.src, edge.dst);
@@ -475,7 +608,8 @@
         const ratio = scale.ratioFor(edge.value, layerGraph.fuel_element_consumption);
         const depth = (a.screen.depth + b.screen.depth) / 2;
         const middle = along(curve, .56);
-        centers.set(identifier, { point: middle, level: edgeStep(index, edge) });
+        const schedule = edgeSchedule(index, identifier);
+        centers.set(identifier, { point: middle, schedule });
         const group = el("g", {
           "data-edge-key": identifier, "data-stage-layer": index, class: "element-edge",
           "data-primary-path": primaryEdge ? "true" : null,
@@ -486,17 +620,27 @@
         const d = curve.map((segment, j) => segment.map((point, i) => (
           i === 0 && j ? "" : (i === 0 ? "M" : i === 1 ? "C" : "") + point.x + " " + point.y
         )).join(" ")).join(" ");
-        const color = r.drawFlowTube(group, { d }, {
+        const tube = schedule ? el("g", { "data-stage-cascade-tube": "" }) : group;
+        let accent;
+        if (schedule) {
+          accent = el("path", { d, fill: "none", stroke: palette.glow, "stroke-width": width + 6, "stroke-linecap": "round",
+            "stroke-linejoin": "round", opacity: 0, "pointer-events": "none", "data-stage-cascade-accent": "" });
+          tube.append(accent);
+          group.append(tube);
+        }
+        const color = r.drawFlowTube(tube, { d }, {
           width, ratio, sourceFamily: families.get(edge.src), targetFamily: families.get(edge.dst),
           palette, phase: ribbonPhase, isPrimary: primaryEdge, defs, gradientId: "stage-edge-" + index + "-" + edgeIndex, source: a.screen, target: b.screen,
         });
-        group.append(el("path", {
+        const arrow = el("path", {
           d: "M-5 -3.5L5 0L-5 3.5Z", fill: color, "data-flow-arrow": "",
           transform: "translate(" + middle.x + " " + middle.y + ") rotate(" + middle.angle * 180 / Math.PI + ")", "pointer-events": "none",
-        }));
-        track(edgeStep(index, edge), group);
+        });
+        group.append(arrow);
+        if (schedule) ribbons.push(prepareRibbon(el, defs, group, tube, arrow, accent, d, width, palette,
+          `stage-cascade-${index}-${edgeIndex}`, schedule));
         const action = () => {
-          if (group.style.display !== "none") options.onEdgeSelect?.(identifier, index);
+          if (!schedule || group.dataset.cascadeEdgeProgress === "1") options.onEdgeSelect?.(identifier, index);
         };
         group.addEventListener("click", action);
         group.addEventListener("keydown", e => activate(e, action));
@@ -510,7 +654,7 @@
       for (let index = 1; index < placements.length; index++) {
         for (const [id, a] of placements[index - 1]) {
           const b = placements[index].get(id);
-          if (b) track(Math.max(nodeStep(index - 1, id), nodeStep(index, id)),
+          if (b) track([nodeSchedule(index - 1, id), nodeSchedule(index, id)],
             stageLine(el, links, a.screen, b.screen, linkStyle));
         }
       }
@@ -532,7 +676,7 @@
         stageLine(el, link, a.point, b.point, { stroke: "transparent", "stroke-width": 12 });
         link.append(el("title", {}, "同一反应 · " + bridge.id));
         links.append(link);
-        track(Math.max(a.level, b.level), link);
+        track([a.schedule, b.schedule], link);
       }
     }
 
@@ -570,9 +714,10 @@
         x: chosen.x, y: chosen.y, fill: primaryEdge ? palette.primary : palette.muted, stroke: palette.outline,
         "stroke-width": 3, "paint-order": "stroke", "dominant-baseline": "central", "text-anchor": "middle",
         "font-weight": primaryEdge ? 700 : 500, "font-size": 10.5, "data-edge-percent": "", "data-stage-layer": index,
+        "data-edge-label-key": key(edge.src, edge.dst),
       }, text);
       labels.append(label);
-      track(edgeStep(index, edge), label);
+      track([edgeSchedule(index, key(edge.src, edge.dst))], label);
     }
     svg.append(shadows, links, art, labels);
     const footer = el("g", { "pointer-events": "none" });
@@ -590,19 +735,24 @@
       const branchNote = el("text", { x: 20, y: 48, fill: palette.muted, "font-size": 12, "data-stage-branch-selection": "" },
         "展开路口 · " + r.formatFormula(expandedSpecies));
       footer.append(branchNote);
-      track(nodeStep(0, expandedSpecies), branchNote);
+      track([nodeSchedule(0, expandedSpecies)], branchNote);
     }
     if (assignment?.flat) footer.append(el("text", {
       x: 950, y: 50, fill: palette.muted, "text-anchor": "end", "font-size": 11, "data-stage-flat-notice": "",
     }, "该图平面布局已最清晰"));
-    let badge;
+    let badge, disconnectedNote;
     if (cascade) {
       badge = el("text", { x: 943, y: 573, fill: palette.text, "font-size": 13, "text-anchor": "end",
         "data-cascade-badge": "", "data-cascade-layers": count });
       footer.append(el("rect", { x: 691, y: 553, width: 264, height: 31, rx: 7, fill: palette.bg, stroke: palette.grid }), badge);
+      if (cascade.firstDisconnected < count) {
+        disconnectedNote = el("text", { x: 943, y: 543, fill: palette.text, stroke: palette.outline, "stroke-width": 3,
+          "paint-order": "stroke", "font-size": 12, "text-anchor": "end", "data-cascade-disconnected": "" }, "补充显示 · 与演示起点不连通");
+        footer.append(disconnectedNote);
+      }
     }
     svg.append(footer);
-    stageFrames.set(svg, { badge, count, backdrop, groups: revealGroups });
+    stageFrames.set(svg, { badge, count, backdrop, tracks, ribbons, disconnectedNote, firstDisconnected: cascade?.firstDisconnected });
     updatePhase(svg, phase, reducedMotion);
     svg.dataset.stageRenderMs = String(performance.now() - started);
     return { layout, scale, graph, assignment };
@@ -614,7 +764,7 @@
       action();
     }
   }
-  const api = { project, swayYaw, branchDepths, branchMembers, render, clearance, buildCascade, cascadeFrame, updatePhase };
+  const api = { project, swayYaw, branchDepths, branchMembers, render, clearance, buildCascade, cascadeFrame, cascadeStepPhase, updatePhase };
   if (typeof module !== "undefined") module.exports = api;
   if (typeof window !== "undefined") window.RNStage3D = api;
 })();

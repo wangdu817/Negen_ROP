@@ -18,6 +18,7 @@
   const fileName = "reaction-map-scene.json";
   const CYCLE_DURATION_MS = 2000;
   const CASCADE_DURATION_MS = 6000;
+  const STAGE_CASCADE_LAYER_MS = 1000;
   const motionPreference = window.matchMedia("(prefers-reduced-motion: reduce)");
   let dataset, cases, species, reactions, scene, activeStoryId;
   let sourceChoice = "current";
@@ -1334,6 +1335,15 @@
     return Number(byId("reaction-graph").querySelector("[data-cascade-badge]")?.dataset.cascadeLayers) || 1;
   }
 
+  function stageCascadeRenderer() {
+    return byId("reaction-graph").hasAttribute("data-stage3d") ? window.RNStage3D : null;
+  }
+
+  function getStageCascadeDurationMs() {
+    if (!cascadeEnabled() || !stageCascadeRenderer()) return null;
+    return cascadeLayers() * STAGE_CASCADE_LAYER_MS / .75;
+  }
+
   function setPlaybackMode(mode) {
     if (!["flow", "cascade"].includes(mode)) throw new TypeError("未知播放方式。");
     if (mode === "cascade" && !cascadeAvailable()) return;
@@ -1351,11 +1361,16 @@
     const step = .75 / layers;
     const index = Math.max(0, Math.min(layers - 1, layerIndex));
     visualPaused = true;
+    const stage = stageCascadeRenderer();
+    if (stage) return setPhase(stage.cascadeStepPhase(layerIndex === null ? null : index, layers));
     return setPhase(layerIndex === null ? .95 : (index + .36) * step);
   }
 
   function stepCascade(delta) {
-    const layer = Math.min(cascadeLayers() - 1, Math.floor(flowPhase / (.75 / cascadeLayers())));
+    const layers = cascadeLayers();
+    const stage = stageCascadeRenderer();
+    const layer = stage ? stage.cascadeFrame(flowPhase, layers).step
+      : Math.min(layers - 1, Math.floor(flowPhase / (.75 / layers)));
     return setStepLayer(layer + delta);
   }
 
@@ -1384,8 +1399,9 @@
     visualTick = undefined;
     if (canAnimateFlow()) {
       if (cascadeEnabled()) {
-        cascadeOrigin ??= now - flowPhase * CASCADE_DURATION_MS;
-        writeFlowPhase(((now - cascadeOrigin) % CASCADE_DURATION_MS) / CASCADE_DURATION_MS);
+        const duration = getStageCascadeDurationMs() ?? CASCADE_DURATION_MS;
+        if (cascadeOrigin?.duration !== duration) cascadeOrigin = { time: now - flowPhase * duration, duration };
+        writeFlowPhase(((now - cascadeOrigin.time) % duration) / duration);
       } else writeFlowPhase((now % CYCLE_DURATION_MS) / CYCLE_DURATION_MS);
       visualTick = requestAnimationFrame(animateFlow);
     }
@@ -1771,7 +1787,6 @@
     try {
       const path = format === "html" ? "api/export/html" : "api/export/media";
       const payload = { scene, format };
-      if (format === "gif" && cascadeEnabled()) payload.duration_s = 6;
       if (scene.view_mode === "stage3d" && (format === "svg" || format === "png")) payload.phase = flowPhase;
       const response = await request(path, payload);
       download(await response.blob(), `reaction-map.${format}`);
@@ -2120,6 +2135,7 @@
 
   window.RN_PRE_WORKBENCH = {
     setFrame, setCase, setStory, setPhase, setPlaybackMode, setStepLayer, setCamera,
+    getStageCascadeDurationMs,
     whenReady: () => ready.then(() => pending),
     getScene: () => JSON.parse(JSON.stringify(scene)),
     getSvg: () => byId("reaction-graph"),

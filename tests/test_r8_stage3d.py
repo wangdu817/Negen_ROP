@@ -1,35 +1,60 @@
 from test_card_3a import node, run_assertions
 
 
-def test_stage_cascade_uses_visible_directed_species_hops(node):
+def test_stage_cascade_respects_the_backbone_and_accounts_for_every_visible_branch(node):
     run_assertions(node, r"""
 const assert = require('node:assert/strict');
 const path = require('node:path');
 const stage = require(path.join(path.dirname(process.argv[1]), 'stage3d.js'));
-const layer = (ids, sources, links) => ({ sources, graph: {
+const layer = (ids, sources, links, main = []) => ({ sources, graph: {
   nodes: ids.map(id => ({ id })),
   edges: links.map(([src, dst, value = 1]) => ({ src, dst, value })),
+  primary_path: { found: main.length > 0, nodes: main,
+    edge_keys: main.slice(1).map((id, index) => main[index] + '->' + id) },
 } });
-const a = layer(['CH4', 'CH3', 'CH2O', 'CO2', 'CO', 'OH', 'N2'], ['CH4'], [
-  ['CH4', 'CH3'], ['CH3', 'CH2O'], ['CH2O', 'CO2'], ['CH3', 'CO2'],
-  ['CO2', 'CH4'], ['OH', 'CH4'], ['CO2', 'CO', 0], ['CH4', 'filtered-out'],
+const chain = ['fuel', 'A', 'B', 'C', 'D', 'product'];
+const edges = chain.slice(1).map((id, index) => [chain[index], id, 10]);
+const branching = layer([...chain, 'left', 'right', 'return', 'free1', 'free2', 'isolated'], ['fuel'], [
+  ...edges, ['fuel', 'product', 2], ['B', 'left', 5], ['B', 'right', 4], ['left', 'return', 3],
+  ['return', 'B', 2], ['product', 'fuel', 1], ['free1', 'free2', 1], ['free2', 'free1', 1],
+  ['A', 'isolated', 0], ['fuel', 'filtered-out', 100],
+], chain);
+const shared = layer(['H2', 'O2', 'OH', 'H2O'], ['H2', 'O2'], [
+  ['H2', 'OH'], ['O2', 'OH'], ['OH', 'H2O'],
 ]);
-const b = layer(['H2', 'O2', 'CH4', 'OH', 'H2O', 'CO2'], ['H2', 'O2'], [
-  ['H2', 'OH'], ['O2', 'OH'], ['OH', 'H2O'], ['CH4', 'CO2'],
-]);
-const reveal = stage.buildCascade([a, b]);
-assert.equal(reveal.count, 4);
-const frames = [0, .21, .41, .61, .91].map(p => stage.cascadeFrame(p, reveal.count));
-assert.deepEqual(frames.map(frame => frame.step), [0, 1, 2, 3, 3]);
-const visible = (layerIndex, step) => [...reveal.levels[layerIndex]].filter(([, n]) => n <= step).map(([id]) => id).sort();
-assert.deepEqual(visible(0, 0), ['CH4']);
-assert.deepEqual(visible(0, 1), ['CH3', 'CH4']);
-assert.deepEqual(visible(0, 2), ['CH2O', 'CH3', 'CH4', 'CO2']);
-assert.deepEqual(visible(0, 3), ['CH2O', 'CH3', 'CH4', 'CO', 'CO2', 'N2', 'OH']);
-assert.deepEqual(visible(1, 0), ['H2', 'O2']);
-assert.deepEqual(visible(1, 1), ['H2', 'O2', 'OH']);
-assert.deepEqual(visible(1, 2), ['H2', 'H2O', 'O2', 'OH']);
-assert.deepEqual(visible(1, 3), ['CH4', 'CO2', 'H2', 'H2O', 'O2', 'OH']);
+const reveal = stage.buildCascade([branching, shared]);
+assert.ok(reveal.count >= chain.length);
+const first = level => [...level].filter(([, step]) => step === 0).map(([id]) => id).sort();
+assert.deepEqual(first(reveal.levels[0]), ['fuel']);
+assert.deepEqual(first(reveal.levels[1]), ['H2', 'O2']);
+const backboneSteps = chain.map(id => reveal.levels[0].get(id));
+assert.ok(backboneSteps.every((step, index) => !index || backboneSteps[index - 1] < step), backboneSteps);
+assert.ok(reveal.levels[1].get('OH') < reveal.levels[1].get('H2O'));
+for (const [index, {graph}] of [branching, shared].entries()) {
+  const levels = reveal.levels[index];
+  const plan = reveal.plans[index];
+  const visible = new Set(graph.nodes.map(node => node.id));
+  const validEdges = graph.edges.filter(({src, dst, value}) => value > 0 && visible.has(src) && visible.has(dst));
+  assert.deepEqual([...levels.keys()].sort(), [...visible].sort());
+  assert.ok([...levels.values()].every(step => Number.isInteger(step) && step >= 0 && step < reveal.count));
+  assert.deepEqual(plan.steps.flatMap(step => step.edges).sort(), validEdges.map(({src, dst}) => src + '->' + dst).sort());
+  for (const {src, dst} of validEdges) {
+    assert.ok(plan.edgeLevels.get(src + '->' + dst) >= Math.max(levels.get(src), levels.get(dst)));
+  }
+}
+assert.equal(reveal.plans[0].edgeLevels.get('B->left'), reveal.plans[0].edgeLevels.get('B->right'));
+const detached = ['free1', 'free2', 'isolated'].map(id => reveal.levels[0].get(id));
+assert.ok(Math.min(...detached) > backboneSteps.at(-1));
+assert.ok(detached.every(step => reveal.plans[0].steps[step].disconnected));
+const phases = Array.from({length: reveal.count}, (_, index) => stage.cascadeStepPhase(index, reveal.count));
+assert.ok(phases.every((phase, index) => phase >= 0 && phase < 1 && (!index || phase > phases[index - 1])));
+assert.deepEqual(phases.map(phase => stage.cascadeFrame(phase, reveal.count).step),
+  Array.from({length: reveal.count}, (_, index) => index));
+
+const short = stage.buildCascade([layer(['A', 'B', 'C'], ['A'], [['A', 'B'], ['B', 'C']], ['A', 'B', 'C'])]);
+assert.equal(short.count, 3);
+assert.deepEqual(['A', 'B', 'C'].map(id => short.levels[0].get(id)), [0, 1, 2]);
+assert.equal(stage.buildCascade([layer(['single'], ['single'], [])]).count, 1);
 """)
 
 
@@ -97,16 +122,18 @@ def test_stage_cascade_steps_without_changing_the_case(tmp_path):
         assert first["badge"].startswith("第 1/") and first["badge"].endswith("非物理时间")
         page.locator("#cascade-next").click()
         second = page.evaluate(snapshot)
-        assert second["nodes"] == ["CH3", "CH4"] and second["edges"] == ["CH4->CH3"]
-        assert second["projections"] == second["labels"] == 2 and second["hiddenFocusable"] == 0
+        assert {"CH3", "CH4"} <= set(second["nodes"]) and "CH4->CH3" in second["edges"]
+        assert second["projections"] == second["labels"] == len(second["nodes"]) and second["hiddenFocusable"] == 0
         assert second["percents"] and second["badge"].startswith("第 2/")
-        assert 0 < first["flameProgress"] < second["flameProgress"] < 1
+        assert 0 <= first["flameProgress"] < second["flameProgress"] < 1
         for angles in [(0, 40), (0, 0), (-22, 18)]:
             page.evaluate("([yaw, pitch]) => window.RN_PRE_WORKBENCH.setCamera(yaw, pitch)", angles)
             assert page.evaluate(snapshot) == second
         page.locator("#cascade-next").click()
         third = page.evaluate(snapshot)
         assert set(second["nodes"]) < set(third["nodes"])
+        page.locator("#cascade-prev").click()
+        assert page.evaluate(snapshot) == second
         page.locator("#cascade-all").click()
         final = page.evaluate(snapshot)
         assert set(third["nodes"]) < set(final["nodes"]) and "CO2" in final["nodes"]
@@ -129,6 +156,130 @@ def test_stage_cascade_steps_without_changing_the_case(tmp_path):
         browser.close()
 
 
+def test_gri30_ribbon_grows_along_the_projected_curve_before_enabling_evidence(tmp_path):
+    from playwright.sync_api import sync_playwright
+
+    data = solve_psr()
+    scene = replace(default_scene(data), view_mode="stage3d", playback_mode="cascade")
+    html = tmp_path / "gri30-ribbons.html"
+    export_html(data, scene, html)
+    with sync_playwright() as automation:
+        browser = automation.chromium.launch(channel="chrome")
+        page = browser.new_page(offline=True, reduced_motion="no-preference", viewport={"width": 1600, "height": 960})
+        errors = []
+        requests = []
+        page.on("pageerror", lambda error: errors.append(str(error)))
+        page.on("request", lambda request: requests.append(request.url))
+        page.goto(html.as_uri())
+        page.evaluate("window.RN_PRE_WORKBENCH.whenReady()")
+        svg = page.locator("#reaction-graph")
+        reveal = svg.evaluate("""svg => {
+          const scene = window.RN_PRE_WORKBENCH.getScene();
+          const graph = window.RN_PRE_OFFLINE.frames[scene.case_id][scene.frame_index].element_flux;
+          return {
+            layers: Number(svg.querySelector('[data-cascade-badge]').dataset.cascadeLayers),
+            main: graph.primary_path.nodes,
+            steps: graph.primary_path.nodes.map(id => Number(
+              svg.querySelector('[data-node-id="' + id + '"]').dataset.cascadeNodeStep)),
+            nodes: graph.nodes.map(node => node.id).sort(),
+            edges: graph.edges.map(edge => edge.src + '->' + edge.dst).sort(),
+          };
+        }""")
+        assert reveal["layers"] >= len(reveal["main"]) > 4
+        assert reveal["steps"] == sorted(set(reveal["steps"])) and reveal["steps"][0] == 0
+
+        samples = svg.evaluate("""async (svg, count) => {
+          const controller = window.RN_PRE_WORKBENCH;
+          const first = svg.querySelector('[data-edge-key="CH4->CH3"]');
+          const step = Number(first.dataset.cascadeEdgeStep);
+          const before = window.RNStage3D.cascadeStepPhase(step - 1, count);
+          const after = window.RNStage3D.cascadeStepPhase(step, count);
+          const path = first.querySelector('[data-edge-base]');
+          const tip = first.querySelector('[data-stage-cascade-tip]');
+          const source = svg.querySelector('[data-node-id="CH4"]');
+          const target = svg.querySelector('[data-node-id="CH3"]');
+          const targetLabel = svg.querySelector('[data-stage-node-label="CH3"]');
+          const percentage = svg.querySelector('[data-edge-label-key="CH4->CH3"]');
+          const finalArrow = first.querySelector('[data-flow-arrow]');
+          const tube = first.querySelector('[data-stage-cascade-tube]');
+          const maskUrl = 'url(#' + first.dataset.cascadeMaskId + ')';
+          const mask = svg.getElementById(first.dataset.cascadeMaskId).querySelector('[data-stage-cascade-mask]');
+          const visible = element => element && getComputedStyle(element).display !== 'none'
+            && element.getClientRects().length > 0;
+          const distanceTo = (point, node) => {
+            const transform = node.transform.baseVal.getItem(0).matrix;
+            return Math.hypot(point.x - transform.e, point.y - transform.f);
+          };
+          const measurements = [];
+          for (let i = 0; i <= 30; i++) {
+            const phase = before + (after - before) * i / 30;
+            await controller.setPhase(phase);
+            const progress = Number(first.dataset.cascadeEdgeProgress);
+            const length = path.getTotalLength();
+            const end = path.getPointAtLength(progress * length);
+            const origin = path.getPointAtLength(0);
+            const destination = path.getPointAtLength(length);
+            const cursor = tip.transform.baseVal.numberOfItems ? tip.transform.baseVal.getItem(0).matrix : null;
+            const tail = path.getPointAtLength(length * .97).matrixTransform(path.getScreenCTM());
+            const hit = document.elementFromPoint(tail.x, tail.y)?.closest('[data-edge-key]')?.dataset.edgeKey;
+            const maskPath = mask.getAttribute('d') === path.getAttribute('d');
+            const maskStyle = getComputedStyle(mask);
+            const firstDash = parseFloat(maskStyle.strokeDasharray);
+            const dashOffset = parseFloat(maskStyle.strokeDashoffset) || 0;
+            const maskLength = Number(mask.getAttribute('pathLength')) || length;
+            const exposed = (firstDash - Math.abs(dashOffset)) / maskLength;
+            measurements.push({
+              phase, progress, length, exposed, tipVisible: visible(tip), arrow: visible(finalArrow),
+              maskApplied: tube.getAttribute('mask') === maskUrl,
+              oriented: distanceTo(origin, source) < distanceTo(origin, target)
+                && distanceTo(destination, target) < distanceTo(destination, source),
+              distance: cursor && Math.hypot(cursor.e - end.x, cursor.f - end.y),
+              target: visible(target), targetLabel: visible(targetLabel), percentage: visible(percentage),
+              edgeTabIndex: first.tabIndex, targetTabIndex: target.tabIndex, hit, maskPath,
+            });
+          }
+          return measurements;
+        }""", reveal["layers"])
+        partial = [item for item in samples if .08 < item["progress"] < .92]
+        assert len(partial) >= 3
+        assert partial[-1]["progress"] - partial[0]["progress"] > .35
+        assert [item["progress"] for item in samples] == sorted(item["progress"] for item in samples)
+        for item in partial:
+            assert item["maskPath"] and item["maskApplied"] and item["oriented"] and item["length"] > 20
+            assert item["tipVisible"] and item["distance"] < .5
+            assert abs(item["exposed"] - item["progress"]) < .01
+            assert not (item["arrow"] or item["target"] or item["targetLabel"] or item["percentage"])
+            assert item["edgeTabIndex"] < 0 and item["targetTabIndex"] < 0
+            assert item.get("hit") != "CH4->CH3"
+
+        connected = samples[-1]
+        assert connected["progress"] == 1
+        assert not connected["maskApplied"]
+        assert connected["arrow"] and connected["target"] and connected["targetLabel"] and connected["percentage"]
+        assert connected["edgeTabIndex"] == connected["targetTabIndex"] == 0
+        page.evaluate("phase => window.RN_PRE_WORKBENCH.setPhase(phase)", partial[len(partial) // 2]["phase"])
+        edge = svg.locator('[data-edge-key="CH4->CH3"]')
+        visible_progress = float(edge.get_attribute("data-cascade-edge-progress"))
+        original_curve = edge.locator("[data-edge-base]").get_attribute("d")
+        page.evaluate("window.RN_PRE_WORKBENCH.setCamera(0, 40)")
+        assert abs(float(edge.get_attribute("data-cascade-edge-progress")) - visible_progress) < 1e-8
+        assert edge.locator("[data-edge-base]").get_attribute("d") != original_curve
+
+        page.locator("#cascade-all").click()
+        assert svg.locator("[data-node-id]:visible").evaluate_all("nodes => nodes.map(n => n.dataset.nodeId).sort()") == reveal["nodes"]
+        assert svg.locator("[data-edge-key]:visible").evaluate_all("edges => edges.map(e => e.dataset.edgeKey).sort()") == reveal["edges"]
+        assert svg.locator("[data-flow-arrow]:visible").count() == len(reveal["edges"])
+        assert svg.locator("[data-stage-cascade-tip]:visible").count() == 0
+        for species in ("CH3", "CO2"):
+            svg.locator(f'[data-node-id="{species}"]').press("Enter")
+            if species == "CH3":
+                page.locator("#toggle-rop").click()
+            assert page.locator("#inspector .species-name").inner_text() == species
+            assert page.locator("#toggle-rop").get_attribute("aria-pressed") == "true"
+        assert requests == [html.as_uri()] and not errors
+        browser.close()
+
+
 def test_stage_cascade_gif_preserves_seed_middle_and_full_view(tmp_path):
     data = solve_psr()
     scene = replace(default_scene(data), view_mode="stage3d", playback_mode="cascade")
@@ -144,6 +295,35 @@ def test_stage_cascade_gif_preserves_seed_middle_and_full_view(tmp_path):
         first, middle, full = frame(0), frame(9), frame(23)
         for left, right in [(first, middle), (middle, full), (first, full)]:
             assert np.count_nonzero(np.any(left[80:295] != right[80:295], axis=-1)) > 500
+
+
+def test_stage_cascade_gif_default_duration_matches_the_rendered_stage(tmp_path):
+    from playwright.sync_api import sync_playwright
+
+    data = solve_psr()
+    scene = replace(default_scene(data), view_mode="stage3d", playback_mode="cascade")
+    html = tmp_path / "adaptive-duration.html"
+    export_html(data, scene, html)
+    with sync_playwright() as automation:
+        browser = automation.chromium.launch(channel="chrome")
+        page = browser.new_page(offline=True, reduced_motion="reduce")
+        page.goto(html.as_uri())
+        page.evaluate("window.RN_PRE_WORKBENCH.whenReady()")
+        steps = int(page.locator("[data-cascade-badge]").get_attribute("data-cascade-layers"))
+        milliseconds = page.evaluate("window.RN_PRE_WORKBENCH.getStageCascadeDurationMs()")
+        assert abs(milliseconds * .75 / 1000 - steps) < 1e-8
+        page.locator("#playback-mode").select_option("flow")
+        assert page.evaluate("window.RN_PRE_WORKBENCH.getStageCascadeDurationMs()") is None
+        browser.close()
+
+    fps = 2
+    gif = export_scene(data, scene, tmp_path / "adaptive-duration.gif", browser_channel="chrome",
+                       width=640, height=420, fps=fps)
+    with Image.open(gif) as image:
+        assert image.n_frames == round(milliseconds * fps / 1000)
+        assert image.info["loop"] == 0
+        image.seek(image.n_frames - 1)
+        image.load()
 
 
 def test_stage_browser_camera_percent_and_stacks(tmp_path):

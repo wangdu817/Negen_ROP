@@ -192,6 +192,14 @@ def _gif(path: Path, pictures: list[Path], fps: int, *, themes=("dark", "light")
     frames[0].save(path, save_all=True, append_images=frames[1:], duration=durations, loop=0, disposal=1, optimize=False)
 
 
+def _uses_adaptive_stage_timing(scene: Scene) -> bool:
+    return (
+        scene.view_mode == "stage3d" and scene.playback_mode == "cascade"
+        and not scene.stories and scene.selected_element is not None
+        and scene.view != "comparison" and scene.analysis_mode != "time_series"
+    )
+
+
 def export_scene(
     dataset: Dataset, scene: Scene, destination: str | Path, *, frame_index: int | None = None,
     phase: float = 0.0, cycles: int = 2,
@@ -214,6 +222,7 @@ def export_scene(
         raise ValueError("Export width and height must be positive integers")
     if not isfinite(phase):
         raise ValueError("Export phase must be finite")
+    adaptive_stage = suffix == ".gif" and duration_s is None and _uses_adaptive_stage_timing(scene)
     if duration_s is None:
         duration_s = 6.0 if scene.playback_mode == "cascade" else 4.0
     if suffix == ".gif" and (
@@ -225,7 +234,7 @@ def export_scene(
     path.parent.mkdir(parents=True, exist_ok=True)
     if suffix == ".gif":
         frame_count = max(1, round(fps * duration_s))
-        chapters = list(_story_frames(dataset, scene, frame_count))
+        chapters = [(None, (None,))] if adaptive_stage else list(_story_frames(dataset, scene, frame_count))
     else:
         if frame_index is not None:
             case = next((item for item in dataset.cases if item.id == scene.case_id), None)
@@ -265,11 +274,20 @@ def export_scene(
                 chapter.append({"index": index, "phase": frame_phase, "camera": camera, "path": str(picture)})
             plan.append({"story_id": story_id, "title": story.title if story is not None else None,
                          "offline": str(chapter_file), "frames": chapter})
-        _render({
+        settings = {
             "offline": str(offline), "format": suffix[1:], "width": width, "height": height,
             "browser_channel": browser_channel, "chapters": plan,
-        }, directory / "render-settings.json", len(frames))
+        }
+        if adaptive_stage:
+            # The browser knows the actual visible 3D stage count once the workbench is ready.
+            settings["stage_cascade_fps"] = fps
+            frame_budget = max(frame_count, 2 * fps * (1 + len(dataset.mechanism.species)))
+        else:
+            frame_budget = len(frames)
+        _render(settings, directory / "render-settings.json", frame_budget)
         if suffix == ".gif":
+            if adaptive_stage:
+                frames = sorted(directory.glob("frame-*.png"), key=lambda frame: int(frame.stem[6:]))
             _gif(path, frames, fps, themes=tuple(sorted(themes)))
         else:
             shutil.copyfile(frames[0], path)
