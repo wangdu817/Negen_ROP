@@ -4,6 +4,7 @@
   const NS = "http://www.w3.org/2000/svg";
   const WIDTH = 980;
   const HEIGHT = 650;
+  const motionPreference = typeof matchMedia === "function" ? matchMedia("(prefers-reduced-motion: reduce)") : undefined;
   const colors = {
     dark: { background: "#0d1a28", grid: "#45596b", panel: "#112030", line: "#72869a", text: "#f0eee6", muted: "#a9bac9", produce: "#61d8c0", consume: "#f2bb72" },
     light: { background: "#f8fafc", grid: "#a0b4c6", panel: "#fff", line: "#637f98", text: "#182937", muted: "#40576b", produce: "#007262", consume: "#995208" },
@@ -664,13 +665,17 @@
     addDefinitions(svg, palette);
     const max = scene.scale.maximum ?? results.flatMap(item => visibleGraph(item, scene).edges)
       .reduce((value, edge) => Math.max(value, edge.value), 0);
-    const left = svgElement("g");
+    const left = svgElement("g", { "data-evidence-layer": 0 });
     const renderOptions = { ...options, isComparison: !!comparison };
     const graph = drawPanel(left, options.caseData, result, renderOptions, max, palette, layout);
     svg.append(left);
     if (comparison) {
-      const right = svgElement("g", { transform: `translate(${WIDTH} 0)` });
-      drawPanel(right, comparison.caseData, comparison.result, renderOptions, max, palette, layout);
+      const right = svgElement("g", { transform: `translate(${WIDTH} 0)`, "data-evidence-layer": 1 });
+      drawPanel(right, comparison.caseData, comparison.result, {
+        ...renderOptions,
+        onSpecies: options.onSpecies ? id => options.onSpecies(id, 1) : null,
+        onReaction: options.onReaction ? id => options.onReaction(id, 1) : null,
+      }, max, palette, layout);
       svg.append(
         right,
         svgElement("path", { d: `M${WIDTH} 0V${HEIGHT}`, stroke: palette.line }),
@@ -697,6 +702,9 @@
       ring.setAttribute("opacity", .8 * (1 - progress));
     }
     for (const ember of svg.querySelectorAll("[data-ember]")) placeEmber(ember, progress);
+    if (svg.getAttribute("data-stage3d") === null && !svg.querySelector("[data-cascade-badge]")) {
+      updateBackground(svg, { phase: progress });
+    }
   }
 
   function placeEmber(ember, phase) {
@@ -787,28 +795,163 @@
     return "url(#" + id + ")";
   }
 
-  function drawBackground(panel, theme, phase, defs, prefix, reducedMotion) {
+  // Each plume defines its x fraction, width, height, lean, reveal threshold,
+  // and whether a distinct blue root can be seen.
+  const flamePlumes = [
+    [.01, 110, 190, -.35, .73, false],
+    [.08, 90, 135, .26, .17, false],
+    [.14, 118, 125, -.18, 0, true],
+    [.19, 105, 63, .44, 0, false],
+    [.28, 113, 103, .20, .09, false],
+    [.36, 99, 60, -.28, .27, false],
+    [.45, 128, 78, .38, .51, false],
+    [.52, 72, 61, -.43, .58, false],
+    [.69, 132, 75, .24, .65, false],
+    [.77, 120, 104, -.48, .73, true],
+    [.90, 143, 149, .12, .80, false],
+    [.98, 104, 205, -.37, .85, true],
+  ];
+
+  function flameTongue(turn, curl, shoulder) {
+    const twist = turn * .52 + curl;
+    return `M-.58 0
+      C-.65 -.17 ${-.46 + shoulder} -.22 ${twist - .34} -.43
+      C${twist - .44} -.64 ${turn - .07} -.77 ${turn} -1
+      C${turn + .04} -.82 ${twist + .31} -.74 ${twist + .22} -.58
+      C${twist + .13} -.43 ${.35 + shoulder} -.34 ${.37 + curl} -.22
+      C.50 -.16 .45 -.05 .58 0 Z`;
+  }
+
+  function paintFlame(group, { phase = .16, progress = 1, step, reducedMotion } = {}) {
+    const still = reducedMotion ?? (group.getAttribute("data-flame-still") === "true");
+    const revealed = Math.max(0, Math.min(1, progress));
+    const spread = step === 0 ? 0 : revealed;
+    const time = still ? .16 : normalizePhase(phase);
+    group.setAttribute("data-flame-still", String(still));
+    group.setAttribute("data-flame-progress", revealed);
+    const angle = 2 * Math.PI * time;
+    for (const [index, plume] of Array.from(group.querySelectorAll("[data-flame-plume]")).entries()) {
+      const [x, width, height, lean, startsAt, hasRoot] = flamePlumes[index];
+      const reveal = startsAt === 0 ? .76 + .24 * spread : Math.min(1, Math.max(0, (spread - startsAt) / .15));
+      plume.setAttribute("opacity", reveal * reveal * (3 - 2 * reveal));
+      if (!reveal) continue;
+      const wave = angle + index * 2.43;
+      const turn = lean + .16 * Math.sin(wave) + .06 * Math.sin(2 * wave);
+      const curl = .13 * Math.cos(wave + .45);
+      const direction = index % 3 === 1 ? -1 : 1;
+      const shoulder = .13 * Math.cos(index * 1.75);
+      const lift = .80 + .12 * spread + .13 * Math.sin(wave - .6);
+      plume.setAttribute("transform", `translate(${WIDTH * x} ${HEIGHT - 5}) scale(${direction * width} ${height * lift})`);
+      const [outer, veil, core, root] = plume.children;
+      outer.setAttribute("d", flameTongue(turn, curl, shoulder));
+      veil.setAttribute("d", flameTongue(turn - .28 * direction, curl - .16, -shoulder));
+      core.setAttribute("d", flameTongue(-.52 * turn, .7 * curl, shoulder));
+      if (hasRoot) root.setAttribute("d", flameTongue(.43 * turn, .3 * curl, -shoulder));
+    }
+    for (const [index, ember] of Array.from(group.querySelectorAll("[data-flame-ember]")).entries()) {
+      const plumeIndex = [2, 3, 1, 4, 6, 8, 10, 11, 11][index];
+      const [x, , height, , startsAt] = flamePlumes[plumeIndex];
+      const strength = startsAt === 0 ? 1 : Math.min(1, Math.max(0, (spread - startsAt) / .15));
+      const ascent = (time + index * .381966) % 1;
+      const drift = 13 * Math.sin(angle + index * 2.12) * ascent;
+      ember.setAttribute("cx", WIDTH * x + (index % 3 - 1) * 26 + drift);
+      ember.setAttribute("cy", HEIGHT - 27 - ascent * (50 + .65 * height));
+      ember.setAttribute("opacity", strength * .46 * Math.sin(Math.PI * ascent) ** 2);
+    }
+  }
+
+  function updateBackground(panel, motion = {}) {
+    for (const group of panel.querySelectorAll("[data-flame-background]")) {
+      paintFlame(group, {
+        progress: Number(group.getAttribute("data-flame-progress")),
+        reducedMotion: motionPreference?.matches,
+        ...motion,
+      });
+    }
+  }
+
+  function drawFlame(panel, defs, prefix, motion) {
+    const warm = (name, stops) => gradient(defs, "linearGradient", prefix + name, { x2: "0%", y2: "100%" }, stops);
+    const plume = warm("-plume", [
+      ["0%", "#f15118", 0], ["18%", "#f44417", .13], ["53%", "#ff6b2a", .57],
+      ["74%", "#ffab43", .65], ["93%", "#a7351b", .21], ["100%", "#833719", 0],
+    ]);
+    const veil = warm("-veil", [
+      ["0%", "#ff2f17", 0], ["29%", "#ff6529", .22], ["64%", "#ff9d3b", .35], ["100%", "#ff4b22", 0],
+    ]);
+    const core = warm("-core", [
+      ["0%", "#ff9b27", 0], ["35%", "#ff8621", .26], ["61%", "#ffb551", .75],
+      ["78%", "#ffd28a", .79], ["100%", "#eb7249", 0],
+    ]);
+    const root = warm("-root", [
+      ["0%", "#345cff", 0], ["52%", "#4165ff", .36], ["79%", "#76a9ff", .78], ["100%", "#3652dc", 0],
+    ]);
+    const bloom = gradient(defs, "radialGradient", prefix + "-flame-bloom", {}, [
+      ["0%", "#ff721e", .25], ["45%", "#ff6a24", .13], ["100%", "#e44a21", 0],
+    ]);
+    const blurId = prefix + "-flame-soften";
+    const blur = svgElement("filter", { id: blurId, x: "-25%", y: "-15%", width: "150%", height: "130%" });
+    blur.append(svgElement("feGaussianBlur", { stdDeviation: .023 }));
+    defs.append(blur);
+    const soften = `url(#${blurId})`;
+    const clipId = prefix + "-flame-clip";
+    const clip = svgElement("clipPath", { id: clipId });
+    clip.append(svgElement("rect", { width: WIDTH, height: HEIGHT }));
+    defs.append(clip);
+    const flames = svgElement("g", {
+      "data-flame-background": "", "clip-path": `url(#${clipId})`, "pointer-events": "none", "aria-hidden": "true",
+    });
+    for (const [index, [, , , lean, startsAt, hasRoot]] of flamePlumes.entries()) {
+      const group = svgElement("g", { "data-flame-plume": "" });
+      group.append(
+        svgElement("path", { fill: plume, filter: soften }),
+        svgElement("path", {
+          fill: veil, filter: soften, transform: `translate(${-.48 * lean} -.03) scale(${.56 + index % 4 * .08} ${.81 + index % 3 * .17})`,
+        }),
+        svgElement("path", {
+          fill: core, filter: soften, transform: `translate(${.42 * lean} -.07) scale(${.38 + index % 3 * .09} ${.56 + index % 4 * .045})`,
+        }),
+      );
+      if (hasRoot) group.append(svgElement("path", {
+        fill: root, filter: soften,
+        transform: startsAt === 0 ? "translate(.02 -.24) scale(.45 .40)" : "translate(.06 -.10) scale(.59 .29)",
+      }));
+      if (index % 2 === 0) group.append(svgElement("ellipse", {
+        cx: 0, cy: -.22, rx: .82, ry: .51, fill: bloom,
+      }));
+      flames.append(group);
+    }
+    for (let index = 0; index < 9; index++) {
+      flames.append(svgElement("circle", { r: .65 + index % 3 * .27, fill: "#ffb765", "data-flame-ember": "" }));
+    }
+    paintFlame(flames, motion);
+    panel.append(flames);
+  }
+
+  function drawBackground(panel, theme, phase, defs, prefix, reducedMotion, motion = {}) {
     const palette = backgroundThemes[theme];
     const backdrop = (fill, attributes = {}) => panel.append(svgElement("rect", { width: WIDTH, height: HEIGHT, fill, ...attributes }));
     backdrop(palette.bg, { "data-stage-background": theme });
     const radial = (name, attrs, stops) => gradient(defs, "radialGradient", prefix + name, attrs, stops);
     if (theme === "flame") {
-      backdrop(gradient(defs, "linearGradient", prefix + "-burn", { x2: "100%", y2: 0 }, [
-        ["0%", "#0c1b36"], ["30%", "#0a0f1d"], ["52%", "#1f1009"],
-        ["66%", "#34170a"], ["84%", "#1d0e08"], ["100%", "#130a07"],
+      backdrop(gradient(defs, "linearGradient", prefix + "-burn", { x2: "0%", y2: "100%" }, [
+        ["0%", "#080b16"], ["45%", "#0d101a"], ["71%", "#151015"], ["93%", "#2b1414"], ["100%", "#0d142a"],
       ]));
-      for (const [name, cx, cy, rx, ry, color, opacity] of [
-        ["front", .60, .62, .13, .50, "#ff7a1a", .11], ["base", .58, .90, .1, .08, "#3b82f6", .12],
-      ]) {
-        const fill = radial("-" + name, {}, [["0%", color, opacity], ["100%", color, 0]]);
-        panel.append(svgElement("ellipse", { cx: WIDTH * cx, cy: HEIGHT * cy, rx: WIDTH * rx, ry: HEIGHT * ry, fill }));
-      }
+      backdrop(radial("-smoke", { cx: "50%", cy: "115%", r: "81%" }, [
+        ["0%", "#9b2f18", .35], ["53%", "#512b31", .16], ["100%", "#1d213d", 0],
+      ]));
     } else if (theme === "paper" || theme === "ember") {
       const warm = palette.light ? [["0%", "#ffc993", .55], ["50%", "#ffe2c4", .25], ["100%", "#ffe2c4", 0]]
         : [["0%", "#ff6a1a", .30], ["45%", "#9a300a", .12], ["100%", "#9a300a", 0]];
       backdrop(radial("-warmth", { cx: palette.light ? "55%" : "50%", cy: palette.light ? "120%" : "118%", r: palette.light ? "85%" : "80%" }, warm));
     }
     if (!palette.light) backdrop(radial("-vignette", {}, [["55%", "#000", 0], ["100%", "#000", .5]]));
+    if (theme === "flame") {
+      drawFlame(panel, defs, prefix, { phase, reducedMotion, ...motion });
+      backdrop(gradient(defs, "linearGradient", prefix + "-flame-legend-shade", { x2: "0%", y2: "100%" }, [
+        ["0%", "#090b13", 0], ["89%", "#090b13", 0], ["93%", "#090b13", .34], ["97%", "#090b13", .83], ["100%", "#090b13", .98],
+      ]), { "pointer-events": "none" });
+    }
     if (theme === "ember" && !reducedMotion) {
       const random = (i, k) => {
         const value = Math.sin(12.9898 * i + 78.233 * k) * 43758.5453;
@@ -980,6 +1123,7 @@
     const clamp = value => Math.max(0, Math.min(1, value));
     const position = normalizePhase(phase);
     const active = Math.min(layerCount, Math.floor(position / step) + 1);
+    updateBackground(svg, { phase: position, progress: layerCount === 1 ? 0 : (active - 1) / (layerCount - 1) });
     const badge = svg.querySelector("[data-cascade-badge]");
     if (badge) badge.textContent = `第 ${active}/${layerCount} 层 · 叙事顺序，非物理时间`;
     for (const node of svg.querySelectorAll("[data-layer]")) {
@@ -1082,8 +1226,7 @@
 
   function drawElementPanel(panel, graph, layout, scale, palette, options) {
     const { theme, defs, prefix, throughMax } = options;
-    drawBackground(panel, theme, normalizePhase(options.phase ?? 0), defs, prefix,
-      typeof matchMedia !== "undefined" && matchMedia("(prefers-reduced-motion: reduce)").matches);
+    drawBackground(panel, theme, normalizePhase(options.phase ?? 0), defs, prefix, motionPreference?.matches);
     const pairKeys = new Set(graph.edges.map(edge => edge.src + "->" + edge.dst));
     const ranked = [...graph.edges].sort((a, b) => b.value - a.value || compareIds(a.src, b.src) || compareIds(a.dst, b.dst));
     const primaryKeys = new Set(graph.primary_path?.found ? graph.primary_path.edge_keys : []);
@@ -1150,10 +1293,11 @@
     const defs = svgElement("defs");
     svg.append(
       svgElement("title", {}, graph.element + " 元素通量网络"),
-      svgElement("desc", {}, "流带方向和线宽表示元素转移方向和通量。"),
+      svgElement("desc", {}, "流带方向和线宽表示元素转移方向和通量。"
+        + (theme === "flame" ? "背景火焰为舞台效果，与工况及放热率无关。" : "")),
       defs,
     );
-    const left = svgElement("g");
+    const left = svgElement("g", { "data-evidence-layer": 0 });
     drawElementPanel(left, current, layout, scale, palette, { ...options, theme, defs, prefix: "left", throughMax });
     svg.append(left);
     if (options.cascade && !reference) {
@@ -1165,10 +1309,12 @@
       updateCascadePhase(svg, options.phase ?? 0, layerCount);
     }
     if (reference) {
-      const right = svgElement("g", { transform: "translate(" + WIDTH + " 0)" });
+      const right = svgElement("g", { transform: "translate(" + WIDTH + " 0)", "data-evidence-layer": 1 });
       drawElementPanel(right, reference, layout, scale, palette, {
         ...options, theme, defs, prefix: "right", throughMax, caseData: comparison.caseData,
         representative: comparison.representative, conditionBanner: comparison.conditionBanner,
+        onSpeciesSelect: options.onSpeciesSelect ? id => options.onSpeciesSelect(id, 1) : null,
+        onEdgeSelect: options.onEdgeSelect ? key => options.onEdgeSelect(key, 1) : null,
       });
       const bannerA = options.conditionBanner, bannerB = comparison.conditionBanner;
       const differences = [["temperature", "温度"], ["pressure", "压力"], ["residence_time", "停留时间"],
@@ -1222,7 +1368,7 @@
   const api = {
     renderGraph, renderElementGraph, updateFlowPhase, updateCascadePhase, svgElement, formatNumber, percent, computeLayeredLayout, computeSharedScale,
     formatFormula, speciesFamily, drawSpeciesOrb, drawFlowTube,
-    stagePresentation: { drawBackground, backgroundThemes, orbRadius, elementLegend },
+    stagePresentation: { drawBackground, updateBackground, backgroundThemes, orbRadius, elementLegend },
   };
   if (typeof window !== "undefined") window.ReactionMap = api;
   if (typeof module !== "undefined" && module.exports) module.exports = api;

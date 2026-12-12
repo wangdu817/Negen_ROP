@@ -63,7 +63,7 @@ def export_html(dataset: Dataset, scene: Scene, destination: str | Path | None =
         case_ids = {presentation.case_id, presentation.comparison_case_id, *presentation.sweep_case_ids}
         return {
             case.id: {
-                str(index): workbench.frame_analysis(presentation, case.id, index)
+                str(index): workbench.frame_analysis(presentation, case.id, index, include_rop_rates=False)
                 for index in range(len(case.axis.values))
             }
             for case in dataset.cases if every_case or case.id in case_ids
@@ -81,10 +81,20 @@ def export_html(dataset: Dataset, scene: Scene, destination: str | Path | None =
             for element in elements
         }
 
+    frames = analyzed(scene, every_case=scene.selected_element is None)
+    story_frames = {story.id: analyzed(_story_scene(scene, story)) for story in scene.stories}
+    case_ids = set(frames).union(*story_frames.values())
+    # ROP uses mechanism-order rates shared by every story, element and species.
+    rop_rates = {
+        case.id: {
+            name: matrix for name in ("net", "forward", "reverse")
+            if (matrix := getattr(case.rates, name)) is not None
+        }
+        for case in dataset.cases if case.id in case_ids
+    }
     output = _make_html({
         "dataset": dataset_summary(dataset), "scene": scene.to_dict(),
-        "frames": analyzed(scene, every_case=scene.selected_element is None),
-        "storyFrames": {story.id: analyzed(_story_scene(scene, story)) for story in scene.stories},
+        "frames": frames, "storyFrames": story_frames, "ropRates": rop_rates,
         "stageElements": stage_elements(scene),
         "storyStageElements": {story.id: stage_elements(_story_scene(scene, story)) for story in scene.stories},
     })

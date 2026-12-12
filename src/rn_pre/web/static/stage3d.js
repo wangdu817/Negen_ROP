@@ -253,7 +253,9 @@
   }
 
   function stageLine(element, parent, a, b, style) {
-    parent.append(element("line", { x1: a.x, y1: a.y, x2: b.x, y2: b.y, ...style }));
+    const line = element("line", { x1: a.x, y1: a.y, x2: b.x, y2: b.y, ...style });
+    parent.append(line);
+    return line;
   }
 
   function linkElements(layers) {
@@ -271,17 +273,96 @@
     return [...left].filter(([id]) => right.has(id)).map(([id, row]) => ({ id, a: row.key, b: right.get(id).key }));
   }
 
+  function buildCascade(layers, sourceIds) {
+    let lastReached = -1;
+    const layerOrders = layers.map(({ graph, sources = sourceIds ?? [graph.primary_path?.start_species] }) => {
+      const outgoing = new Map(graph.nodes.map(({ id }) => [id, []]));
+      for (const { src, dst, value } of graph.edges) {
+        if (value > 0 && outgoing.has(src) && outgoing.has(dst)) outgoing.get(src).push(dst);
+      }
+      const queue = [...new Set(sources.filter(id => outgoing.has(id)))];
+      const levels = new Map(queue.map(id => [id, 0]));
+      for (const id of queue) {
+        const level = levels.get(id);
+        lastReached = Math.max(lastReached, level);
+        for (const next of outgoing.get(id)) {
+          if (levels.has(next)) continue;
+          levels.set(next, level + 1);
+          queue.push(next);
+        }
+      }
+      return { levels, ids: outgoing.keys(), unreachable: outgoing.size !== levels.size };
+    });
+    const last = lastReached + Number(layerOrders.some(order => order.unreachable));
+    const levels = layerOrders.map(({ levels, ids }) => {
+      for (const id of ids) if (!levels.has(id)) levels.set(id, last);
+      return levels;
+    });
+    return { levels, count: Math.max(1, last + 1) };
+  }
+
+  function cascadeFrame(value, count, reducedMotion = false) {
+    const phase = ((value % 1) + 1) % 1;
+    const position = phase / (.75 / count);
+    const step = Math.min(count - 1, Math.floor(position));
+    const mix = reducedMotion || step === 0 ? 1 : limit((position - step) / .35, 0, 1);
+    return { phase, step, mix, progress: (step + mix) / count, reducedMotion };
+  }
+
+  const stageFrames = new WeakMap();
+
+  function updatePhase(svg, phase, reducedMotion) {
+    const state = stageFrames.get(svg);
+    if (!state) return;
+    const { badge, count, backdrop, groups } = state;
+    const frame = badge ? cascadeFrame(phase, count, reducedMotion) : { phase, progress: 1, reducedMotion };
+    window.ReactionMap.stagePresentation.updateBackground?.(backdrop, frame);
+    if (!badge) return;
+    if (state.step !== frame.step) {
+      badge.textContent = `第 ${frame.step + 1}/${count} 层 · 叙事顺序，非物理时间`;
+    }
+    for (const [level, group] of groups.entries()) {
+      const alpha = level < frame.step ? 1 : level === frame.step ? frame.mix : 0;
+      if (group.alpha === alpha) continue;
+      group.alpha = alpha;
+      for (const { element, tabIndex, opacity } of group.elements) {
+        element.style.display = alpha > 0 ? "" : "none";
+        element.style.opacity = alpha > 0 && alpha < 1 ? opacity * alpha : "";
+        if (tabIndex !== null) element.setAttribute("tabindex", alpha > 0 ? tabIndex : -1);
+      }
+    }
+    state.step = frame.step;
+  }
+
   function render(svg, layers, options) {
     const started = performance.now();
     const r = window.ReactionMap, el = r.svgElement;
-    const { scene, stage, phase = 0, expansion } = options;
+    const { scene, stage, phase = 0, expansion, reducedMotion = false } = options;
+    const visible = graph => scene.show_estimated_edges === false
+      ? { ...graph, edges: graph.edges.filter(edge => edge.basis === "unique") } : graph;
+    layers = layers.map(layer => ({ ...layer, graph: visible(layer.graph) }));
     const graphs = layers.map(layer => layer.graph);
     const graph = graphs[0];
-    const shared = options.scaleGraphs ?? graphs;
+    const shared = options.scaleGraphs?.map(visible) ?? graphs;
     const layout = options.layout ?? r.computeLayeredLayout(shared, scene);
     const assignment = stage.depth_mode === "branch" ? options.assignment ?? branchDepths(graph, layout) : null;
     const placements = markerPositions(layers, layout, assignment, stage, expansion);
     const selection = scene.selection ?? {};
+    const sources = selection.source_species?.length ? selection.source_species
+      : selection.start_species ? [selection.start_species] : undefined;
+    const cascade = options.cascade ? buildCascade(layers, sources) : null;
+    const count = cascade?.count ?? 1;
+    const revealGroups = Array.from({ length: count }, () => ({ elements: [] }));
+    const nodeStep = (index, id) => cascade?.levels[index].get(id) ?? 0;
+    const edgeStep = (index, edge) => Math.max(nodeStep(index, edge.src), nodeStep(index, edge.dst));
+    const track = (level, ...elements) => {
+      if (!cascade) return;
+      for (const element of elements) {
+        revealGroups[level].elements.push({ element, tabIndex: element.getAttribute("tabindex"),
+          opacity: Number(element.getAttribute("opacity") ?? 1) });
+      }
+    };
+    const ribbonPhase = cascade ? (phase * 3) % 1 : phase;
     const scale = r.computeSharedScale(shared, {
       mode: scene.scale?.mode, maximum: scene.scale?.maximum,
       threshold: selection.threshold_mode === "absolute" ? selection.threshold : undefined,
@@ -299,12 +380,15 @@
     svg.setAttribute("data-stage3d", stage.depth_mode);
     svg.setAttribute("data-stage-flat", String(!!assignment?.flat));
     svg.setAttribute("font-family", "Segoe UI, Microsoft YaHei UI, PingFang SC, sans-serif");
-    svg.append(el("title", {}, "三维元素通量舞台"));
+    const description = "流带方向和线宽表示元素转移方向和通量。";
+    svg.append(el("title", {}, "三维元素通量舞台"), el("desc", {}, theme === "flame"
+      ? description + "背景火焰用于汇报演示，与工况及放热率无关。" : description));
     const backdrop = el("g", { "pointer-events": "none" });
-    drawBackground(backdrop, theme, phase, defs, "stage", window.matchMedia("(prefers-reduced-motion: reduce)").matches);
+    drawBackground(backdrop, theme, phase, defs, "stage", reducedMotion,
+      cascade ? cascadeFrame(phase, count, reducedMotion) : { phase, progress: 1, reducedMotion });
     svg.append(backdrop);
 
-    const floor = el("g", { "pointer-events": "none", "data-stage-floor": "", opacity: .5 });
+    const floor = el("g", { "pointer-events": "none", "data-stage-floor": "", opacity: theme === "flame" ? .28 : .5 });
     const onFloor = (x, z) => project({ x: WIDTH / 2 + x * S, y: HEIGHT / 2 + 1.35 * S, z }, stage.yaw, stage.pitch);
     const gridColor = palette.light ? "#d3c1b5" : "#1d3557";
     for (let x = -3; x <= 3; x += .5) stageLine(el, floor, onFloor(x, -1.5), onFloor(x, 1.5), { stroke: gridColor, "stroke-width": .8 });
@@ -343,12 +427,13 @@
       for (const [id, { node, world, screen }] of points) {
         const radius = orbRadius(node, throughput);
         const bottom = onFloor((world.x - WIDTH / 2) / S, world.z);
-        shadows.append(el("ellipse", {
+        const shadow = el("ellipse", {
           cx: bottom.x, cy: bottom.y, rx: 1.15 * radius,
           ry: Math.max(2, .9 * radius * Math.sin(stage.pitch * Math.PI / 180) + 1.5),
           fill: "#000", opacity: palette.light ? .18 : .45, filter: "url(#stage-shadow)",
-        }));
-        stageLine(el, shadows, bottom, { x: screen.x, y: screen.y + radius }, {
+        });
+        shadows.append(shadow);
+        const pillar = stageLine(el, shadows, bottom, { x: screen.x, y: screen.y + radius }, {
           stroke: "#7dd3fc", "stroke-width": 1, opacity: .22, "stroke-dasharray": "2 3", "data-stage-pillar": "",
         });
         const group = el("g", {
@@ -360,14 +445,18 @@
         });
         group.append(el("title", {}, (node.label ?? id) + " · " + layerGraph.element));
         r.drawSpeciesOrb(group, {
-          family: families.get(id), radius, palette, phase, isPrimary: primary.has(id),
+          family: families.get(id), radius, palette, phase: ribbonPhase, isPrimary: primary.has(id),
           defs, prefix: "stage", isFocus: selection.focus_species === id, label: scene.labels?.[id] ?? node.label ?? id,
         });
         const label = group.querySelector("text");
         label.remove();
         label.setAttribute("transform", group.getAttribute("transform"));
+        label.setAttribute("data-stage-node-label", id);
         labels.append(label);
-        const action = () => options.onSpeciesSelect?.(id, index);
+        track(nodeStep(index, id), group, label, shadow, pillar);
+        const action = () => {
+          if (group.style.display !== "none") options.onSpeciesSelect?.(id, index);
+        };
         group.addEventListener("click", action);
         group.addEventListener("keydown", e => activate(e, action));
         objects.push({ group, depth: screen.depth });
@@ -386,7 +475,7 @@
         const ratio = scale.ratioFor(edge.value, layerGraph.fuel_element_consumption);
         const depth = (a.screen.depth + b.screen.depth) / 2;
         const middle = along(curve, .56);
-        centers.set(identifier, middle);
+        centers.set(identifier, { point: middle, level: edgeStep(index, edge) });
         const group = el("g", {
           "data-edge-key": identifier, "data-stage-layer": index, class: "element-edge",
           "data-primary-path": primaryEdge ? "true" : null,
@@ -399,13 +488,16 @@
         )).join(" ")).join(" ");
         const color = r.drawFlowTube(group, { d }, {
           width, ratio, sourceFamily: families.get(edge.src), targetFamily: families.get(edge.dst),
-          palette, phase, isPrimary: primaryEdge, defs, gradientId: "stage-edge-" + index + "-" + edgeIndex, source: a.screen, target: b.screen,
+          palette, phase: ribbonPhase, isPrimary: primaryEdge, defs, gradientId: "stage-edge-" + index + "-" + edgeIndex, source: a.screen, target: b.screen,
         });
         group.append(el("path", {
           d: "M-5 -3.5L5 0L-5 3.5Z", fill: color, "data-flow-arrow": "",
           transform: "translate(" + middle.x + " " + middle.y + ") rotate(" + middle.angle * 180 / Math.PI + ")", "pointer-events": "none",
         }));
-        const action = () => options.onEdgeSelect?.(identifier, index);
+        track(edgeStep(index, edge), group);
+        const action = () => {
+          if (group.style.display !== "none") options.onEdgeSelect?.(identifier, index);
+        };
         group.addEventListener("click", action);
         group.addEventListener("keydown", e => activate(e, action));
         objects.push({ group, depth });
@@ -418,14 +510,17 @@
       for (let index = 1; index < placements.length; index++) {
         for (const [id, a] of placements[index - 1]) {
           const b = placements[index].get(id);
-          if (b) stageLine(el, links, a.screen, b.screen, linkStyle);
+          if (b) track(Math.max(nodeStep(index - 1, id), nodeStep(index, id)),
+            stageLine(el, links, a.screen, b.screen, linkStyle));
         }
       }
     } else if (stage.depth_mode === "element") {
       for (const bridge of linkElements(layers)) {
         const a = edgeCenters[0].get(bridge.a), b = edgeCenters[1].get(bridge.b);
+        if (!a || !b) continue;
         const link = el("g", { class: "stage-bridge", role: "button", tabindex: 0, "data-stage-reaction-id": bridge.id, "aria-label": "同一反应" });
         const action = () => {
+          if (link.style.display === "none") return;
           options.onEdgeSelect?.(bridge.a, 0);
           for (const group of svg.querySelectorAll("[data-edge-key]")) {
             if ([bridge.a, bridge.b].includes(group.getAttribute("data-edge-key"))) group.setAttribute("opacity", 1);
@@ -433,10 +528,11 @@
         };
         link.addEventListener("click", action);
         link.addEventListener("keydown", e => activate(e, action));
-        stageLine(el, link, a, b, linkStyle);
-        stageLine(el, link, a, b, { stroke: "transparent", "stroke-width": 12 });
+        stageLine(el, link, a.point, b.point, linkStyle);
+        stageLine(el, link, a.point, b.point, { stroke: "transparent", "stroke-width": 12 });
         link.append(el("title", {}, "同一反应 · " + bridge.id));
         links.append(link);
+        track(Math.max(a.level, b.level), link);
       }
     }
 
@@ -470,11 +566,13 @@
       }
       if (!chosen) continue;
       boxes.push(chosen);
-      labels.append(el("text", {
+      const label = el("text", {
         x: chosen.x, y: chosen.y, fill: primaryEdge ? palette.primary : palette.muted, stroke: palette.outline,
         "stroke-width": 3, "paint-order": "stroke", "dominant-baseline": "central", "text-anchor": "middle",
         "font-weight": primaryEdge ? 700 : 500, "font-size": 10.5, "data-edge-percent": "", "data-stage-layer": index,
-      }, text));
+      }, text);
+      labels.append(label);
+      track(edgeStep(index, edge), label);
     }
     svg.append(shadows, links, art, labels);
     const footer = el("g", { "pointer-events": "none" });
@@ -487,13 +585,25 @@
         : layers.map(layer => layer.graph.element).join(" / ") + " · 同一反应";
       footer.append(el("text", { x: 20, y: 48, fill: palette.muted, "font-size": 12 }, second));
     }
-    if (scene.stage?.expanded_species && stage.depth_mode === "branch") footer.append(el("text", {
-      x: 20, y: 48, fill: palette.muted, "font-size": 12, "data-stage-branch-selection": "",
-    }, "展开路口 · " + r.formatFormula(scene.stage.expanded_species)));
+    const expandedSpecies = scene.stage?.expanded_species;
+    if (stage.depth_mode === "branch" && placements[0].has(expandedSpecies)) {
+      const branchNote = el("text", { x: 20, y: 48, fill: palette.muted, "font-size": 12, "data-stage-branch-selection": "" },
+        "展开路口 · " + r.formatFormula(expandedSpecies));
+      footer.append(branchNote);
+      track(nodeStep(0, expandedSpecies), branchNote);
+    }
     if (assignment?.flat) footer.append(el("text", {
       x: 950, y: 50, fill: palette.muted, "text-anchor": "end", "font-size": 11, "data-stage-flat-notice": "",
     }, "该图平面布局已最清晰"));
+    let badge;
+    if (cascade) {
+      badge = el("text", { x: 943, y: 573, fill: palette.text, "font-size": 13, "text-anchor": "end",
+        "data-cascade-badge": "", "data-cascade-layers": count });
+      footer.append(el("rect", { x: 691, y: 553, width: 264, height: 31, rx: 7, fill: palette.bg, stroke: palette.grid }), badge);
+    }
     svg.append(footer);
+    stageFrames.set(svg, { badge, count, backdrop, groups: revealGroups });
+    updatePhase(svg, phase, reducedMotion);
     svg.dataset.stageRenderMs = String(performance.now() - started);
     return { layout, scale, graph, assignment };
   }
@@ -504,7 +614,7 @@
       action();
     }
   }
-  const api = { project, swayYaw, branchDepths, branchMembers, render, clearance };
+  const api = { project, swayYaw, branchDepths, branchMembers, render, clearance, buildCascade, cascadeFrame, updatePhase };
   if (typeof module !== "undefined") module.exports = api;
   if (typeof window !== "undefined") window.RNStage3D = api;
 })();

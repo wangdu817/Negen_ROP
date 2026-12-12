@@ -23,7 +23,7 @@
   let sourceChoice = "current";
   let sweepGraphs = [];
   let stageLayers = [], stageAssignment, stageLayout, stageTransition, stageAnimation, stageCamera;
-  let stageLayerSelection = 0;
+  let evidenceLayer;
   let primary, comparison, currentReaction, layout, timer, statusTimer;
   let selectedElementEdge;
   let selectedElementSpecies;
@@ -32,6 +32,7 @@
   let traceDepth = 4;
   let evidenceOpen = false;
   let ropEvidence = false;
+  const ropCache = new WeakMap();
   let flowPhase = 0;
   let cascadeOrigin;
   let visualTick;
@@ -269,8 +270,41 @@
     return atoms.includes("N") ? "N" : atoms[0];
   }
 
-  async function stageResults(entries, stage) {
-    const layers = entries.map(([id, result]) => ({ graph: elementGraph(result), condition: result.condition_banner, id }))
+  function frameContext(id, frame, result) {
+    const representativeFrame = elementGraph(result) ? result.representative?.selected_frame_index : null;
+    return { result, caseData: { ...cases.get(id), frame: representativeFrame ?? frame } };
+  }
+
+  function stageContext(id, frame, result) {
+    return { ...frameContext(id, frame, result), graph: elementGraph(result), condition: result.condition_banner, id };
+  }
+
+  function evidenceContexts() {
+    return scene.view_mode === "stage3d" && stageSettings().depth_mode !== "branch" && stageLayers.length
+      ? stageLayers : [primary, comparison];
+  }
+
+  function selectedEvidenceContext() {
+    return evidenceContexts().find(context => context && context.caseData.id === evidenceLayer?.caseId
+      && elementGraph(context.result)?.element === evidenceLayer?.element) ?? primary;
+  }
+
+  function selectEvidenceContext(context) {
+    evidenceLayer = { caseId: context.caseData.id, element: elementGraph(context.result)?.element };
+  }
+
+  function selectEvidenceSpecies(id, context) {
+    selectEvidenceContext(context);
+    selectedElementSpecies = id;
+    currentReaction = selectedElementEdge = undefined;
+  }
+
+  function selectedEvidenceSpecies() {
+    return selectedElementSpecies === undefined ? scene.selection.focus_species : selectedElementSpecies;
+  }
+
+  async function stageResults(entries, stage, frames) {
+    const layers = entries.map(([id, result]) => stageContext(id, frames.get(id), result))
       .filter(layer => layer.graph);
     if (stage.depth_mode !== "element" || !layers.length) return layers;
     const atom = otherStageElement();
@@ -281,7 +315,7 @@
         ? offline.storyStageElements?.[activeStoryId]?.[atom]?.[id]?.[frame] ?? offline.stageElements?.[atom]?.[id]?.[frame]
         : await (await request("api/frame", { scene: { ...scene, selected_element: atom }, case_id: id, frame })).json();
       const graph = elementGraph(result);
-      return graph ? [layers[0], { graph, condition: result.condition_banner, id }] : layers;
+      return graph ? [layers[0], stageContext(id, frame, result)] : layers;
     } catch (error) {
       note(error.message, true);
       return layers;
@@ -353,7 +387,7 @@
     const stage = { ...saved, ...stageCamera };
     const active = scene.view_mode === "stage3d" && window.RNStage3D && stageLayers.length;
     const front = stage.depth_mode === "branch" && stage.yaw === 0 && stage.pitch === 0;
-    if (!active || front) {
+    if (!active || (front && !options.cascade)) {
       return renderElementGraph(svg, graph, active ? { ...options, onMove: null } : options, comparisonOptions);
     }
     const layers = stage.depth_mode === "branch" ? stageLayers.slice(0, 1) : stageLayers;
@@ -368,16 +402,14 @@
       } else if (selected) expansion = { weight: id => weight(selected, id) };
     }
     const rendered = render(svg, layers, {
-      ...options, stage, expansion, layout: stageLayout, assignment: stageAssignment,
+      ...options, stage, expansion, layout: stageLayout, assignment: stageAssignment, reducedMotion: motionPreference.matches,
       scaleGraphs: stage.depth_mode === "branch" ? options.graphs : undefined,
       onSpeciesSelect: (id, index) => {
-        stageLayerSelection = index;
-        options.onSpeciesSelect?.(id);
+        options.onSpeciesSelect?.(id, index);
         if (stage.depth_mode === "branch") expandStage(id);
       },
       onEdgeSelect: (key, index) => {
-        stageLayerSelection = index;
-        options.onEdgeSelect?.(key);
+        options.onEdgeSelect?.(key, index);
       },
     });
     stageLayout = rendered.layout;
@@ -404,15 +436,13 @@
         const ordered = [...new Set([caseId, ...sweep, comparisonId].filter(Boolean))]
           .filter(id => results.has(id) && (id === caseId || sweep.includes(id) || view === "comparison"))
           .map(id => [id, results.get(id)]);
-        const layers = scene.view_mode === "stage3d" ? await stageResults(ordered, stageSettings()) : [];
+        const layers = scene.view_mode === "stage3d" ? await stageResults(ordered, stageSettings(), frames) : [];
         if (serial !== nextRender) return;
         stageLayers = layers;
         stageLayout = stageAssignment = undefined;
-        stageLayerSelection = 0;
         const other = view === "comparison" && comparisonId ? results.get(comparisonId) : undefined;
-        primary = { result: main, caseData: { ...currentCase(), frame: main.representative?.selected_frame_index ?? frame } };
-        const otherFrame = other?.representative?.selected_frame_index ?? comparisonFrame ?? 0;
-        comparison = other ? { result: other, caseData: { ...cases.get(comparisonId), frame: otherFrame } } : null;
+        primary = frameContext(caseId, frame, main);
+        comparison = other ? frameContext(comparisonId, comparisonFrame ?? 0, other) : null;
         sweepGraphs = sweep.map(id => elementGraph(results.get(id))).filter(Boolean);
         paint();
         byId("workspace").setAttribute("aria-busy", "false");
@@ -428,27 +458,22 @@
     if (!primary) return;
     syncStageControls();
     const graph = byId("reaction-graph");
-    const previousNodeId = document.activeElement?.getAttribute("data-node-id");
-    const previousEdgeKey = document.activeElement?.matches(":focus-visible")
-      ? document.activeElement.getAttribute("data-edge-key") : undefined;
+    const previous = document.activeElement;
+    const layerOf = node => node?.closest("[data-stage-layer]")?.dataset.stageLayer
+      ?? node?.closest("[data-evidence-layer]")?.dataset.evidenceLayer;
+    const previousLayer = layerOf(previous);
+    const previousNodeId = previous?.getAttribute("data-node-id");
+    const previousEdgeKey = previous?.matches(":focus-visible") ? previous.getAttribute("data-edge-key") : undefined;
     const result = primary.result;
     const elementFlux = elementGraph(result);
     const compareFlux = elementGraph(comparison?.result);
-    const onSpecies = offline && !elementFlux ? null : id => {
+    const onSpecies = (id, index = 0) => {
+      selectEvidenceSpecies(id, evidenceContexts()[index] ?? primary);
       setEvidenceOpen(true);
-      selectedElementSpecies = id;
-      currentReaction = selectedElementEdge = undefined;
-      ropEvidence = false;
-      if (elementFlux && scene.view !== "competition") {
-        paint();
-        return;
-      }
-      if (offline) {
-        paint();
-        return;
-      }
-      scene.selection.focus_species = id;
-      refresh();
+      const changeGraphFocus = !elementFlux || (scene.view === "competition" && index === 0 && !ropEvidence);
+      if (changeGraphFocus) scene.selection.focus_species = id;
+      paint();
+      if (changeGraphFocus && !offline) refresh();
     };
     const onMove = offline ? null : (id, position) => {
       scene.layout = { ...scene.layout, [id]: { ...position, locked: true } };
@@ -462,9 +487,11 @@
         graphs: !compareFlux && sweepGraphs.length ? sweepGraphs : undefined,
         trace: scene.view === "trace" ? traceAtDepth(result.upstream) : undefined,
         selectedEdgeKey: selectedElementEdge, onSpeciesSelect: onSpecies,
-        onEdgeSelect: key => {
-          selectedElementEdge = selectedElementEdge === key ? undefined : key;
-          selectedElementSpecies = undefined;
+        onEdgeSelect: (key, index = 0) => {
+          const context = evidenceContexts()[index] ?? primary;
+          const sameEdge = selectedElementEdge === key && selectedEvidenceContext() === context;
+          selectEvidenceSpecies(undefined, context);
+          selectedElementEdge = sameEdge ? undefined : key;
           ropEvidence = false;
           setEvidenceOpen(true);
           paint();
@@ -477,8 +504,11 @@
     } else {
       rendered = renderGraph(graph, result, {
         ...renderOptions, layout, reactions, reactionId: currentReaction, onSpecies,
-        onReaction: id => {
-          currentReaction = currentReaction === id ? undefined : id;
+        onReaction: (id, index = 0) => {
+          const context = evidenceContexts()[index] ?? primary;
+          const sameReaction = currentReaction === id && selectedEvidenceContext() === context;
+          selectEvidenceContext(context);
+          currentReaction = sameReaction ? undefined : id;
           setEvidenceOpen(true);
           paint();
         },
@@ -487,11 +517,13 @@
     }
     if (previousNodeId) {
       Array.from(graph.querySelectorAll("[data-node-id]"))
-        .find(item => item.getAttribute("data-node-id") === previousNodeId)?.focus({ preventScroll: true });
+        .find(item => item.getAttribute("data-node-id") === previousNodeId && layerOf(item) === previousLayer)
+        ?.focus({ preventScroll: true });
     }
     if (previousEdgeKey) {
       Array.from(graph.querySelectorAll("[data-edge-key]"))
-        .find(item => item.getAttribute("data-edge-key") === previousEdgeKey)?.focus({ preventScroll: true });
+        .find(item => item.getAttribute("data-edge-key") === previousEdgeKey && layerOf(item) === previousLayer)
+        ?.focus({ preventScroll: true });
     }
     byId("rate-unit").textContent = (elementFlux ?? result).unit;
     syncPathSelectors(elementFlux, result.filtered_species);
@@ -668,8 +700,8 @@
 
   function openCompetitionBranch(key) {
     scene.view = "relay";
+    selectEvidenceSpecies(undefined, primary);
     selectedElementEdge = key;
-    selectedElementSpecies = undefined;
     ropEvidence = false;
     setEvidenceOpen(true);
     refresh().then(() => {
@@ -706,9 +738,11 @@
       const value = amount(row.value) + (scene.show_percentages && row.share != null ? ` · ${percent(row.share)}` : "");
       button.append(element("strong", row.neighbor), element("span", value, { className: "branch-value" }), track);
       button.addEventListener("click", () => {
-        if (offline) {
+        if (offline || prefix === "evidence") {
+          selectEvidenceSpecies(undefined, prefix === "evidence" ? selectedEvidenceContext() : primary);
           selectedElementEdge = key;
-          selectedElementSpecies = undefined;
+          ropEvidence = false;
+          setEvidenceOpen(true);
           paint();
         } else {
           openCompetitionBranch(key);
@@ -740,15 +774,15 @@
     const field = element("select", undefined, { attrs: { id: "competition-node" } });
     appendOptions(field, visibleChoices(flux), "未指定");
     field.value = scene.selection.focus_species ?? "";
-    field.disabled = !!offline;
     field.addEventListener("change", () => {
       scene.selection.focus_species = field.value || null;
-      selectedElementSpecies = scene.selection.focus_species;
-      selectedElementEdge = undefined;
-      refresh();
+      selectEvidenceSpecies(scene.selection.focus_species, primary);
+      paint();
+      if (!offline) refresh();
     });
     const label = element("label", "当前分析节点", { className: "analysis-node-label" });
     label.append(field);
+    if (summary?.species_id !== scene.selection.focus_species) summary = elementNodeSummary(flux, scene.selection.focus_species);
     if (!summary || summary.incoming_total === null) {
       panel.replaceChildren(label, element("p", "请选择图中的物种。"));
       return;
@@ -869,6 +903,22 @@
     return list;
   }
 
+  function elementNodeSummary(graph, id) {
+    const focus = graph.nodes.find(node => node.id === id);
+    if (!focus) return null;
+    const branch = (incoming, total) => graph.edges
+      .filter(item => (incoming ? item.dst : item.src) === focus.id)
+      .map(item => ({ ...item, neighbor: incoming ? item.src : item.dst, share: total > 0 ? item.value / total : null }))
+      .sort((left, right) => right.value - left.value || left.neighbor.localeCompare(right.neighbor));
+    const incoming = branch(true, focus.total_in);
+    const outgoing = branch(false, focus.total_out);
+    const hidden = (rows, total) => Math.max(0, total - rows.reduce((sum, item) => sum + item.value, 0));
+    return {
+      unit: graph.unit, incoming, outgoing, incoming_total: focus.total_in, outgoing_total: focus.total_out,
+      hidden_in: hidden(incoming, focus.total_in), hidden_out: hidden(outgoing, focus.total_out),
+    };
+  }
+
   function paintElementEvidence(inspector, graph) {
     const value = amount => `${formatNumber(amount, 6)} ${graph.unit}`;
     const edge = graph.edges.find(item => `${item.src}->${item.dst}` === selectedElementEdge);
@@ -908,20 +958,10 @@
       inspector.append(element("p", "当前筛选设置隐藏了所选流带。", { className: "empty" }));
       return;
     }
-    const focusId = selectedElementSpecies ?? scene.selection.focus_species;
+    const focusId = selectedEvidenceSpecies();
     const focus = graph.nodes.find(node => node.id === focusId);
     if (focus) {
-      const branch = (incoming, total) => graph.edges
-        .filter(item => (incoming ? item.dst : item.src) === focus.id)
-        .map(item => ({ ...item, neighbor: incoming ? item.src : item.dst, share: total > 0 ? item.value / total : null }))
-        .sort((left, right) => right.value - left.value || left.neighbor.localeCompare(right.neighbor));
-      const incoming = branch(true, focus.total_in);
-      const outgoing = branch(false, focus.total_out);
-      const hidden = (rows, total) => Math.max(0, total - rows.reduce((sum, item) => sum + item.value, 0));
-      const summary = {
-        unit: graph.unit, incoming, outgoing, incoming_total: focus.total_in, outgoing_total: focus.total_out,
-        hidden_in: hidden(incoming, focus.total_in), hidden_out: hidden(outgoing, focus.total_out),
-      };
+      const summary = elementNodeSummary(graph, focusId);
       const columns = element("div", undefined, { className: "node-evidence-columns" });
       columns.append(competitionColumn(summary, "incoming", "evidence"), competitionColumn(summary, "outgoing", "evidence"));
       inspector.append(element("h3", focus.label, { className: "edge-title" }), columns);
@@ -930,9 +970,67 @@
     inspector.append(element("p", "点击流带查看成员反应。", { className: "empty" }));
   }
 
-  function evidenceMeta(inspector, caseData, focus) {
+  function ropRates({ result, caseData }) {
+    if (result.rop_rates) return result.rop_rates;
+    const frames = offline?.ropRates?.[caseData.id];
+    return frames && Object.fromEntries(Object.entries(frames).map(([key, matrix]) => [key, matrix[caseData.frame]]));
+  }
+
+  function ropFocus(context, id) {
+    if (!id || !species.has(id)) return null;
+    const { result } = context;
+    const rates = ropRates(context);
+    if (!rates) return result.focus?.species_id === id ? result.focus : null;
+    if (!ropCache.has(result)) ropCache.set(result, new Map());
+    const cache = ropCache.get(result);
+    if (cache.has(id)) return cache.get(id);
+
+    const denominators = { produce: 0, consume: 0 };
+    const visible = { produce: new Map(), consume: new Map() };
+    for (const edge of result.edges) {
+      if (edge.species_id === id) {
+        const shown = visible[edge.direction];
+        shown.set(edge.reaction_id, (shown.get(edge.reaction_id) ?? 0) + edge.value);
+      }
+    }
+    const entries = [];
+    const append = (reaction, direction, value) => {
+      if (value <= 0) return;
+      denominators[direction] += value;
+      entries.push({ reaction_id: reaction.id, direction, value, displayed: visible[direction].has(reaction.id) });
+    };
+    // Mechanism-order rates follow the net and gross stoichiometric accounting in analyze_frame.
+    dataset.mechanism.reactions.forEach((reaction, index) => {
+      const input = Object.hasOwn(reaction.reactants, id) ? reaction.reactants[id] : 0;
+      const output = Object.hasOwn(reaction.products, id) ? reaction.products[id] : 0;
+      const forward = rates.forward?.[index];
+      const reverse = rates.reverse?.[index];
+      if (result.accounting === "gross") {
+        const forwardRate = Math.max(0, forward ?? 0);
+        const reverseRate = Math.max(0, reverse ?? 0);
+        append(reaction, "produce", output * forwardRate + input * reverseRate);
+        append(reaction, "consume", input * forwardRate + output * reverseRate);
+      } else if (input !== output) {
+        const net = rates.net?.[index] ?? (forward != null && reverse != null ? forward - reverse : 0);
+        const value = (output - input) * net;
+        append(reaction, value > 0 ? "produce" : "consume", Math.abs(value));
+      }
+    });
+    const compare = (a, b) => a === b ? 0 : a < b ? -1 : 1;
+    entries.sort((a, b) => b.value - a.value || compare(a.reaction_id, b.reaction_id) || compare(a.direction, b.direction));
+    for (const entry of entries) entry.share = entry.value / denominators[entry.direction];
+    const hidden = Object.fromEntries(Object.entries(visible).map(([direction, shown]) => [
+      direction, Math.max(0, denominators[direction] - [...shown.values()].reduce((sum, value) => sum + value, 0)),
+    ]));
+    const focus = { species_id: id, denominators, hidden, entries };
+    cache.set(id, focus);
+    return focus;
+  }
+
+  function evidenceMeta(inspector, { result, caseData }, focus) {
     const { state, frame, axis } = caseData;
     const entries = [
+      ["工况", caseData.label],
       [axis.label || axisNames[axis.kind], `${formatNumber(axis.values[frame], 6)} ${axis.unit}`],
       ["温度", state.temperature?.[frame] == null ? "—" : `${formatNumber(state.temperature[frame], 6)} K`],
       ["压力", state.pressure?.[frame] == null ? "—" : `${formatNumber(state.pressure[frame], 6)} Pa`],
@@ -940,24 +1038,26 @@
     if (focus) {
       const index = species.get(focus.species_id).index;
       entries.push(["摩尔分数", formatNumber(state.mole_fractions?.[frame]?.[index], 5)]);
+      entries.push(["速率单位", result.unit]);
       if (state.net_production_rates) {
         const total = state.net_production_rates[frame][index];
         entries.push(["物种净生成速率", `${formatNumber(total)}`]);
-        entries.push(["速率单位", primary.result.unit]);
       }
     }
     const section = element("section", undefined, { className: "metadata" });
     const list = element("dl");
     entries.forEach(([key, value]) => list.append(element("dt", key), element("dd", value)));
-    section.append(element("h3", "帧状态"), list);
+    section.append(element("h3", result.representative?.is_integral ? "采样帧状态" : "帧状态"), list);
     inspector.append(section);
   }
 
-  function focusSection(direction, focus, result) {
+  function focusSection(direction, focus, result, referenceFocus, elementFlux) {
     const directionText = direction === "produce" ? "生成" : "消耗";
     const total = focus.denominators[direction];
     const hidden = focus.hidden[direction];
-    const section = element("section", undefined, { className: "contribution" });
+    const section = element("section", undefined, {
+      className: "contribution", attrs: { "data-rop-direction": direction, "data-rop-total": total },
+    });
     const heading = element("div", undefined, { className: "contribution-heading" });
     const summary = element("div", undefined, { className: "summary-lines" });
     const line = (label, value) => {
@@ -965,9 +1065,10 @@
       const text = `${label} ${formatNumber(value)}${scene.show_percentages && fraction !== null ? `（${percent(fraction)}）` : ""}`;
       return element("div", text);
     };
-    summary.append(line("筛选前贡献", total), line("图中未显示", hidden));
-    if (comparison?.result.focus && result.accounting === comparison.result.accounting) {
-      const reference = comparison.result.focus.denominators[direction];
+    summary.append(line("筛选前贡献", total));
+    if (!elementFlux) summary.append(line("图中未显示", hidden));
+    if (referenceFocus) {
+      const reference = referenceFocus.denominators[direction];
       summary.append(element("div", `对照 ${formatNumber(reference)} · 差 ${formatNumber(reference - total)}`));
     }
     heading.append(element("h3", directionText, { className: direction }), summary);
@@ -983,8 +1084,9 @@
         className: `entry ${direction}`,
         attrs: {
           type: "button", "aria-pressed": currentReaction === entry.reaction_id,
-          "data-displayed": entry.displayed,
-          title: `原反应 #${reaction.original_number} · ${directionText} ${formatNumber(entry.value)} ${result.unit} · ${percent(entry.share)}${entry.displayed ? "" : " · 未显示在图中"}`,
+          "data-reaction-id": entry.reaction_id, "data-rop-value": entry.value,
+          ...(!elementFlux && { "data-displayed": entry.displayed }),
+          title: `原反应 #${reaction.original_number} · ${directionText} ${formatNumber(entry.value)} ${result.unit} · ${percent(entry.share)}${elementFlux || entry.displayed ? "" : " · 未显示在图中"}`,
         },
       });
       const equation = element("span", undefined, { className: "entry-equation" });
@@ -1008,7 +1110,9 @@
       for (const entry of entries.slice(4)) {
         const reaction = reactions.get(entry.reaction_id);
         const amount = `${formatNumber(entry.value)} ${result.unit}${scene.show_percentages ? ` · ${percent(entry.share)}` : ""}`;
-        const button = element("button", `#${reaction.original_number} ${reaction.equation} · ${amount}`, { attrs: { type: "button" } });
+        const button = element("button", `#${reaction.original_number} ${reaction.equation} · ${amount}`, {
+          attrs: { type: "button", "data-reaction-id": entry.reaction_id, "data-rop-value": entry.value },
+        });
         button.addEventListener("click", () => { currentReaction = entry.reaction_id; paint(); });
         const item = element("li");
         item.append(button);
@@ -1020,7 +1124,7 @@
     return section;
   }
 
-  function reactionDetails(inspector, result) {
+  function reactionDetails(inspector, context, reference) {
     const reaction = reactions.get(currentReaction);
     if (!reaction) return;
     const section = element("section", undefined, { className: "reaction-details" });
@@ -1029,16 +1133,19 @@
     close.addEventListener("click", () => { currentReaction = undefined; paint(); });
     heading.append(element("h3", `原反应 #${reaction.original_number}`), close);
     section.append(heading, element("p", reaction.equation));
-    const rateSets = [[result, comparison ? "当前工况" : null], [comparison?.result, comparison ? "对照工况" : null]];
-    for (const [frameResult, label] of rateSets) {
-      const rates = frameResult?.rates_by_reaction?.[currentReaction];
+    for (const frame of [context, reference].filter(Boolean)) {
+      const raw = ropRates(frame);
+      const rates = raw ? Object.fromEntries(Object.entries(raw).map(([key, values]) => [key, values[reaction.index]]))
+        : frame.result.rates_by_reaction?.[currentReaction];
       if (!rates) continue;
-      const list = element("dl");
+      const list = element("dl", undefined, { attrs: { "data-rate-case": frame.caseData.id } });
       for (const [key, rateLabel] of [["forward", "原始正向速率"], ["reverse", "原始逆向速率"], ["net", "原始净速率"]]) {
-        list.append(element("dt", rateLabel), element("dd", formatNumber(rates[key], 5)));
+        list.append(element("dt", rateLabel), element("dd", formatNumber(rates[key], 5), {
+          attrs: rates[key] == null ? {} : { "data-rate-kind": key, "data-rate-value": rates[key] },
+        }));
       }
-      list.append(element("dt", "速率单位"), element("dd", result.unit));
-      if (label) section.append(element("p", label));
+      list.append(element("dt", "速率单位"), element("dd", frame.result.unit));
+      if (reference) section.append(element("p", frame.caseData.label));
       section.append(list);
     }
     if (!section.querySelector("dl")) {
@@ -1050,17 +1157,23 @@
   function paintEvidence() {
     const inspector = byId("inspector");
     inspector.replaceChildren();
-    const result = primary.result;
-    const flux = scene.view_mode === "stage3d" && stageLayers[stageLayerSelection]?.graph || elementGraph(result);
+    delete inspector.dataset.ropSpecies;
+    delete inspector.dataset.ropAccounting;
+    const context = selectedEvidenceContext();
+    const { result, caseData } = context;
+    inspector.dataset.caseId = caseData.id;
+    inspector.dataset.frame = caseData.frame;
+    const flux = elementGraph(result);
     const showRop = !!flux && ropEvidence;
-    byId("evidence-tools").hidden = !flux && !!offline;
+    byId("evidence-tools").hidden = false;
     byId("toggle-rop").hidden = !flux;
     byId("toggle-rop").setAttribute("aria-pressed", showRop);
     byId("toggle-rop").textContent = showRop ? "返回元素通量证据" : "查看自由基/物种 ROP 详情";
-    byId("rop-focus-field").hidden = (!!flux && !showRop) || !!offline;
+    byId("rop-focus-field").hidden = !!flux && !showRop;
     byId("evidence-unallocated").hidden = !flux;
     byId("edge-audit").replaceChildren();
-    byId("rop-focus").value = scene.selection.focus_species ?? "";
+    const id = selectedEvidenceSpecies();
+    byId("rop-focus").value = id ?? "";
     setEvidenceOpen(evidenceOpen);
     if (flux) {
       paintUnallocated(flux);
@@ -1069,21 +1182,30 @@
         return;
       }
     }
-    const focus = result.focus;
+    const focus = ropFocus(context, id);
+    const reference = caseData.id === primary.caseData.id ? comparison
+      : caseData.id === comparison?.caseData.id ? primary : null;
+    const referenceFocus = result.accounting === reference?.result.accounting ? ropFocus(reference, id) : null;
     if (focus) {
+      inspector.dataset.ropSpecies = focus.species_id;
+      inspector.dataset.ropAccounting = result.accounting;
       const item = species.get(focus.species_id);
       const heading = element("div", undefined, { className: "species-heading" });
       const composition = Object.entries(item.composition).map(([atom, count]) => `${atom}₍${count}₎`).join(" ");
       const name = Object.hasOwn(scene.labels, item.id) ? scene.labels[item.id] || item.name : item.name;
       heading.append(element("div", name, { className: "species-name" }),
-        element("div", composition || "元素组成未导入", { className: "species-meta" }));
+        element("div", composition || "元素组成未导入", { className: "species-meta" }),
+        element("div", result.accounting === "gross" ? "总正逆贡献" : "净贡献", { className: "species-meta" }));
       inspector.append(heading);
     } else {
       inspector.append(element("p", "点击物种可查看生成与消耗贡献。", { className: "empty" }));
     }
-    reactionDetails(inspector, result);
-    if (focus) inspector.append(focusSection("produce", focus, result), focusSection("consume", focus, result));
-    evidenceMeta(inspector, primary.caseData, focus);
+    reactionDetails(inspector, context, reference);
+    if (focus) {
+      inspector.append(focusSection("produce", focus, result, referenceFocus, flux),
+        focusSection("consume", focus, result, referenceFocus, flux));
+    }
+    evidenceMeta(inspector, context, focus);
   }
 
   function paintTimeline() {
@@ -1199,8 +1321,9 @@
   }
 
   function cascadeAvailable() {
-    return !!elementGraph(primary?.result) && scene.analysis_mode === "representative" && scene.view !== "comparison"
-      && scene.view_mode !== "stage3d";
+    return !!elementGraph(primary?.result) && scene.view !== "comparison" && (
+      scene.analysis_mode === "representative" || (scene.view_mode === "stage3d" && scene.analysis_mode === "condition_sweep")
+    );
   }
 
   function cascadeEnabled() {
@@ -1236,6 +1359,14 @@
     return setStepLayer(layer + delta);
   }
 
+  function replayCascade() {
+    if (!cascadeEnabled()) return;
+    visualPaused = explicitPhase = false;
+    cascadeOrigin = undefined;
+    writeFlowPhase(0);
+    syncVisualClock();
+  }
+
   function canAnimateFlow() {
     return byId("reaction-graph").getAttribute("data-graph") === "element"
       && !explicitPhase && !visualPaused && (cascadeEnabled() || !motionPreference.matches);
@@ -1244,8 +1375,9 @@
   function writeFlowPhase(value) {
     flowPhase = ((value % 1) + 1) % 1;
     const graph = byId("reaction-graph");
-    if (cascadeEnabled()) updateCascadePhase(graph, flowPhase, cascadeLayers());
     updateFlowPhase(graph, cascadeEnabled() ? (flowPhase * 3) % 1 : flowPhase);
+    if (graph.hasAttribute("data-stage3d")) window.RNStage3D.updatePhase(graph, flowPhase, motionPreference.matches);
+    else if (cascadeEnabled()) updateCascadePhase(graph, flowPhase, cascadeLayers());
   }
 
   function animateFlow(now) {
@@ -1267,12 +1399,15 @@
       visualTick = undefined;
     }
     if (visualOnlyPlayback()) {
-      const hasFlow = !!byId("reaction-graph").querySelector("[data-flow-pulse]");
-      byId("play").disabled = cascadeEnabled() ? !hasFlow : motionPreference.matches || !hasFlow;
-      updatePlayButton(animating && hasFlow, true);
+      const graph = byId("reaction-graph");
+      const hasVisual = cascadeEnabled() ? !!graph.querySelector("[data-node-id]") : !!graph.querySelector("[data-flow-pulse]");
+      byId("play").disabled = !hasVisual || (!cascadeEnabled() && motionPreference.matches);
+      updatePlayButton(animating && hasVisual, true);
     }
     byId("playback-mode-field").hidden = !cascadeAvailable();
-    byId("playback-mode").value = cascadeEnabled() ? "cascade" : "flow";
+    const playbackMode = byId("playback-mode");
+    playbackMode.value = cascadeEnabled() ? "cascade" : "flow";
+    playbackMode.querySelector('[value="cascade"]').textContent = scene.view_mode === "stage3d" ? "沿通量逐层演示" : "沿主路逐层演示";
     byId("cascade-controls").hidden = !cascadeEnabled();
   }
 
@@ -1286,7 +1421,8 @@
   function updatePlayButton(active, visual = false) {
     const button = byId("play");
     button.setAttribute("aria-pressed", active);
-    button.setAttribute("aria-label", (active ? "暂停" : "播放") + (visual ? "流动" : ""));
+    const activity = visual ? (cascadeEnabled() ? "逐层演示" : "流动") : "";
+    button.setAttribute("aria-label", (active ? "暂停" : "播放") + activity);
     button.querySelector("path").setAttribute("d", active ? "M5 3h3v14H5zm7 0h3v14h-3z" : "M6 3l10 7-10 7Z");
   }
 
@@ -1350,7 +1486,7 @@
       scene.representative_rule = next.converged
         ? representativeRule("steady") : representativeRule("explicit_frame", scene.frame_index);
     }
-    currentReaction = selectedElementEdge = undefined;
+    currentReaction = selectedElementEdge = evidenceLayer = undefined;
     layout = undefined;
     if (scene.view === "comparison") setComparison();
     else if (scene.comparison_case_id === caseId) {
@@ -1423,7 +1559,7 @@
     flowPhase = 0;
     cascadeOrigin = undefined;
     visualPaused = scene.playback_mode === "cascade";
-    currentReaction = selectedElementEdge = selectedElementSpecies = undefined;
+    currentReaction = selectedElementEdge = selectedElementSpecies = evidenceLayer = undefined;
     ropEvidence = false;
     layout = undefined;
     return refresh();
@@ -1636,6 +1772,7 @@
       const path = format === "html" ? "api/export/html" : "api/export/media";
       const payload = { scene, format };
       if (format === "gif" && cascadeEnabled()) payload.duration_s = 6;
+      if (scene.view_mode === "stage3d" && (format === "svg" || format === "png")) payload.phase = flowPhase;
       const response = await request(path, payload);
       download(await response.blob(), `reaction-map.${format}`);
       note(`${format.toUpperCase()} 已生成。`);
@@ -1732,6 +1869,7 @@
     byId("cascade-prev").addEventListener("click", () => stepCascade(-1));
     byId("cascade-next").addEventListener("click", () => stepCascade(1));
     byId("cascade-all").addEventListener("click", () => setStepLayer(null));
+    byId("cascade-replay").addEventListener("click", replayCascade);
     document.addEventListener("keydown", event => {
       if (!cascadeEnabled() || event.altKey || event.ctrlKey || event.metaKey || event.shiftKey
         || event.target.closest("input, select, textarea, [contenteditable], dialog[open]")) return;
@@ -1748,17 +1886,16 @@
     byId("toggle-rop").addEventListener("click", () => {
       ropEvidence = !ropEvidence;
       currentReaction = undefined;
-      if (ropEvidence && selectedElementSpecies && !offline && scene.selection.focus_species !== selectedElementSpecies) {
-        scene.selection.focus_species = selectedElementSpecies;
-        refresh();
-        return;
-      }
       paintEvidence();
     });
     byId("rop-focus").addEventListener("change", event => {
-      scene.selection.focus_species = event.target.value || null;
-      currentReaction = undefined;
-      refresh();
+      const context = selectedEvidenceContext();
+      const id = event.target.value || null;
+      selectEvidenceSpecies(id, context);
+      const changeGraphFocus = !elementGraph(context.result);
+      if (changeGraphFocus) scene.selection.focus_species = id;
+      paintEvidence();
+      if (changeGraphFocus && !offline) refresh();
     });
     byId("dataset-source").addEventListener("change", event => {
       const choice = event.target.value;
@@ -1806,7 +1943,7 @@
     byId("selected-element").addEventListener("change", event => {
       scene.selected_element = event.target.value || null;
       selectedElementEdge = undefined;
-      selectedElementSpecies = undefined;
+      selectedElementSpecies = evidenceLayer = undefined;
       ropEvidence = false;
       refresh();
     });
@@ -1903,7 +2040,8 @@
         const restored = await (await request("api/scene", { scene: parsed })).json();
         stop();
         scene = restored;
-        activeStoryId = currentReaction = layout = undefined;
+        activeStoryId = currentReaction = selectedElementEdge = selectedElementSpecies = evidenceLayer = layout = undefined;
+        ropEvidence = false;
         if (scene.view === "comparison" && scene.comparison_case_id === null) setComparison();
         await refresh();
         note("场景已恢复。");
@@ -1952,12 +2090,12 @@
     dataset = data;
     cases = new Map(dataset.cases.map(item => [item.id, item]));
     species = new Map(dataset.mechanism.species.map((item, index) => [item.id, { ...item, index }]));
-    reactions = new Map(dataset.mechanism.reactions.map(item => [item.id, item]));
+    reactions = new Map(dataset.mechanism.reactions.map((item, index) => [item.id, { ...item, index }]));
     scene = saved ? { ...defaultScene(), ...saved } : defaultScene();
     stageCamera = stageTransition = undefined;
     cancelAnimationFrame(stageAnimation);
     primary = comparison = currentReaction = selectedElementEdge = activeStoryId = layout = undefined;
-    selectedElementSpecies = undefined;
+    selectedElementSpecies = evidenceLayer = undefined;
     activeBridge = undefined;
     ropEvidence = false;
     setEvidenceOpen(false);

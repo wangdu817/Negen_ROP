@@ -17,7 +17,10 @@ def dataset_summary(dataset: Dataset) -> dict:
         for item in dataset.mechanism.species
     ]
     reactions = [
-        {"id": item.id, "original_number": item.original_number, "equation": item.equation}
+        {
+            "id": item.id, "original_number": item.original_number, "equation": item.equation,
+            "reactants": dict(item.reactants), "products": dict(item.products),
+        }
         for item in dataset.mechanism.reactions
     ]
     cases = [
@@ -433,7 +436,7 @@ class Workbench:
             result["comparison"] = compare_graphs(graph, self._element_graph(scene, other))
         return result
 
-    def frame_analysis(self, scene: Scene, case_id: str, frame_index: int) -> dict:
+    def frame_analysis(self, scene: Scene, case_id: str, frame_index: int, *, include_rop_rates: bool = True) -> dict:
         needs_representative = scene.selected_element or len(scene.selection.source_species) == 2
         representative = self.representative_analysis(scene, case_id, frame_index) if needs_representative else {}
         actual_index = representative.get("representative", {}).get("selected_frame_index") if scene.selected_element else None
@@ -463,5 +466,7 @@ class Workbench:
             }
             for reaction_id in sorted(reaction_ids)
         }
+        if include_rop_rates:
+            result["rop_rates"] = {name: matrix[frame_index] for name, matrix in rates.items() if matrix is not None}
         result.update(representative)
         return result

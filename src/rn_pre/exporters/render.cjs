@@ -87,7 +87,7 @@ async function render(playwright, settings) {
       viewport: { width: settings.width, height: settings.height },
       deviceScaleFactor: 1,
       offline: true,
-      reducedMotion: "reduce",
+      reducedMotion: settings.format === "gif" ? "no-preference" : "reduce",
     });
     const workbench = await context.newPage();
     const failures = [];

@@ -1,6 +1,38 @@
 from test_card_3a import node, run_assertions
 
 
+def test_stage_cascade_uses_visible_directed_species_hops(node):
+    run_assertions(node, r"""
+const assert = require('node:assert/strict');
+const path = require('node:path');
+const stage = require(path.join(path.dirname(process.argv[1]), 'stage3d.js'));
+const layer = (ids, sources, links) => ({ sources, graph: {
+  nodes: ids.map(id => ({ id })),
+  edges: links.map(([src, dst, value = 1]) => ({ src, dst, value })),
+} });
+const a = layer(['CH4', 'CH3', 'CH2O', 'CO2', 'CO', 'OH', 'N2'], ['CH4'], [
+  ['CH4', 'CH3'], ['CH3', 'CH2O'], ['CH2O', 'CO2'], ['CH3', 'CO2'],
+  ['CO2', 'CH4'], ['OH', 'CH4'], ['CO2', 'CO', 0], ['CH4', 'filtered-out'],
+]);
+const b = layer(['H2', 'O2', 'CH4', 'OH', 'H2O', 'CO2'], ['H2', 'O2'], [
+  ['H2', 'OH'], ['O2', 'OH'], ['OH', 'H2O'], ['CH4', 'CO2'],
+]);
+const reveal = stage.buildCascade([a, b]);
+assert.equal(reveal.count, 4);
+const frames = [0, .21, .41, .61, .91].map(p => stage.cascadeFrame(p, reveal.count));
+assert.deepEqual(frames.map(frame => frame.step), [0, 1, 2, 3, 3]);
+const visible = (layerIndex, step) => [...reveal.levels[layerIndex]].filter(([, n]) => n <= step).map(([id]) => id).sort();
+assert.deepEqual(visible(0, 0), ['CH4']);
+assert.deepEqual(visible(0, 1), ['CH3', 'CH4']);
+assert.deepEqual(visible(0, 2), ['CH2O', 'CH3', 'CH4', 'CO2']);
+assert.deepEqual(visible(0, 3), ['CH2O', 'CH3', 'CH4', 'CO', 'CO2', 'N2', 'OH']);
+assert.deepEqual(visible(1, 0), ['H2', 'O2']);
+assert.deepEqual(visible(1, 1), ['H2', 'O2', 'OH']);
+assert.deepEqual(visible(1, 2), ['H2', 'H2O', 'O2', 'OH']);
+assert.deepEqual(visible(1, 3), ['CH4', 'CO2', 'H2', 'H2O', 'O2', 'OH']);
+""")
+
+
 def test_stage_projection_and_flat_branch(node):
     run_assertions(node, r"""
 const assert = require('node:assert/strict');
@@ -28,6 +60,90 @@ from PIL import Image
 from rn_pre.exporters import export_html, export_scene
 from rn_pre.solvers import default_gri30_temperature_sweep, solve_psr
 from rn_pre.web.workbench import default_scene
+
+
+def test_stage_cascade_steps_without_changing_the_case(tmp_path):
+    from playwright.sync_api import sync_playwright
+
+    data = solve_psr()
+    scene = replace(default_scene(data), view_mode="stage3d", playback_mode="cascade")
+    html = tmp_path / "stage-cascade.html"
+    export_html(data, scene, html)
+    with sync_playwright() as automation:
+        browser = automation.chromium.launch(channel="chrome")
+        page = browser.new_page(offline=True, reduced_motion="reduce")
+        page.goto(html.as_uri())
+        page.evaluate("window.RN_PRE_WORKBENCH.whenReady()")
+        snapshot = """() => {
+          const svg = window.RN_PRE_WORKBENCH.getSvg();
+          const isVisible = e => getComputedStyle(e).display !== 'none';
+          const all = selector => [...svg.querySelectorAll(selector)];
+          const ids = selector => all(selector).filter(isVisible).map(e => e.dataset.nodeId || e.dataset.edgeKey).sort();
+          return {
+            nodes: ids('[data-node-id]'), edges: ids('[data-edge-key]'),
+            projections: all('[data-stage-pillar]').filter(isVisible).length,
+            labels: all('[data-stage-node-label]').filter(isVisible).length,
+            percents: all('[data-edge-percent]').filter(isVisible).map(e => e.textContent).sort(),
+            hiddenFocusable: all('[data-node-id], [data-edge-key]').filter(e => !isVisible(e) && e.tabIndex >= 0).length,
+            flameProgress: Number(svg.querySelector('[data-flame-background]').getAttribute('data-flame-progress')),
+            banner: svg.querySelector('[data-condition-banner]').textContent,
+            badge: svg.querySelector('[data-cascade-badge]').textContent,
+            frame: window.RN_PRE_WORKBENCH.getScene().frame_index,
+          };
+        }"""
+        first = page.evaluate(snapshot)
+        assert first["nodes"] == ["CH4"] and not first["edges"] and not first["percents"]
+        assert first["projections"] == first["labels"] == 1 and first["hiddenFocusable"] == 0
+        assert first["badge"].startswith("第 1/") and first["badge"].endswith("非物理时间")
+        page.locator("#cascade-next").click()
+        second = page.evaluate(snapshot)
+        assert second["nodes"] == ["CH3", "CH4"] and second["edges"] == ["CH4->CH3"]
+        assert second["projections"] == second["labels"] == 2 and second["hiddenFocusable"] == 0
+        assert second["percents"] and second["badge"].startswith("第 2/")
+        assert 0 < first["flameProgress"] < second["flameProgress"] < 1
+        for angles in [(0, 40), (0, 0), (-22, 18)]:
+            page.evaluate("([yaw, pitch]) => window.RN_PRE_WORKBENCH.setCamera(yaw, pitch)", angles)
+            assert page.evaluate(snapshot) == second
+        page.locator("#cascade-next").click()
+        third = page.evaluate(snapshot)
+        assert set(second["nodes"]) < set(third["nodes"])
+        page.locator("#cascade-all").click()
+        final = page.evaluate(snapshot)
+        assert set(third["nodes"]) < set(final["nodes"]) and "CO2" in final["nodes"]
+        assert final["flameProgress"] == 1
+        assert final["projections"] == final["labels"] == len(final["nodes"])
+        assert {state["banner"] for state in [first, second, third, final]} == {first["banner"]}
+        assert {state["frame"] for state in [first, second, third, final]} == {scene.frame_index}
+        page.locator("#cascade-first").click()
+        assert page.evaluate(snapshot) == first
+        page.locator("#cascade-all").click()
+        page.locator("#cascade-replay").click()
+        page.wait_for_function("document.querySelector('[data-cascade-badge]').textContent.startsWith('第 2/')")
+        page.locator("#play").click()
+        paused = page.locator("#reaction-graph").inner_html()
+        page.wait_for_timeout(150)
+        assert page.locator("#reaction-graph").inner_html() == paused
+        page.locator("#playback-mode").select_option("flow")
+        assert page.locator("[data-cascade-badge]").count() == 0
+        assert page.locator("[data-node-id]:visible").count() == len(final["nodes"])
+        browser.close()
+
+
+def test_stage_cascade_gif_preserves_seed_middle_and_full_view(tmp_path):
+    data = solve_psr()
+    scene = replace(default_scene(data), view_mode="stage3d", playback_mode="cascade")
+    gif = export_scene(data, scene, tmp_path / "cascade.gif", browser_channel="chrome",
+                       width=640, height=420, fps=6, duration_s=4)
+    with Image.open(gif) as image:
+        assert image.n_frames == 24 and image.info["loop"] == 0
+
+        def frame(index):
+            image.seek(index)
+            return np.array(image.convert("RGB"))
+
+        first, middle, full = frame(0), frame(9), frame(23)
+        for left, right in [(first, middle), (middle, full), (first, full)]:
+            assert np.count_nonzero(np.any(left[80:295] != right[80:295], axis=-1)) > 500
 
 
 def test_stage_browser_camera_percent_and_stacks(tmp_path):
@@ -126,8 +242,18 @@ const { chromium } = require(process.argv[1]);
     assert.ok(Math.abs((stack.widths[0]-1.8)/(stack.widths[1]-1.8) - stack.flux[0]/stack.flux[1]) < .01);
     assert.ok(stack.links > 5);
     assert.equal(stack.incorrectLinks, 0);
+    await use('#playback-mode','cascade');
+    const visibleFuels = await stage().locator('[data-node-id]:visible').evaluateAll(nodes =>
+      nodes.map(n => n.dataset.stageLayer + ':' + n.dataset.nodeId).sort());
+    assert.deepEqual(visibleFuels, ['0:CH4', '1:CH4']);
+    assert.equal(await stage().locator('[data-edge-key]:visible').count(), 0);
+    assert.equal(await stage().locator('[data-stage-link]:visible').count(), 1);
+    await page.locator('#cascade-next').click();
+    assert.equal(await stage().locator('[data-edge-key="CH4->CH3"]:visible').count(), 2);
     await use('#stage-depth','element');
     assert.equal(await stage().getAttribute('data-stage3d'), 'element');
+    await page.locator('#cascade-first').click();
+    assert.equal(await stage().locator('[data-edge-key]:visible, [data-stage-reaction-id]:visible').count(), 0);
     assert.equal(await stage().locator('[data-stage-link][marker-end], [data-stage-link][data-edge-percent]').count(), 0);
     await page.goto(pathToFileURL(process.argv[3]).href);
     await page.evaluate(() => window.RN_PRE_WORKBENCH.whenReady());

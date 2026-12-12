@@ -243,7 +243,7 @@ def make_handler(workbench: Workbench):
                         export_scene(
                             current.dataset, scene, target, width=payload.get("width", 1280),
                             height=payload.get("height", 720), fps=payload.get("fps", 12),
-                            duration_s=payload.get("duration_s", 4.0),
+                            duration_s=payload.get("duration_s"), phase=payload.get("phase", 0.0),
                         )
                         body = target.read_bytes()
                     self.send_bytes(body, _MEDIA_TYPES[extension], filename=filename)
