@@ -274,95 +274,108 @@
   }
 
   const cascadeRevealEnd = .75;
-  const compareIds = (a, b) => a < b ? -1 : Number(a > b);
+  const cascadeActivationFraction = .25;
+  const cascadeActivationDescription = `按各物种最强可达流入的 ${100 * cascadeActivationFraction}% 首次点亮，弱流待两端点亮后补连。`;
 
-  function planCascade(graph, sources) {
-    const ids = new Set(graph.nodes.map(({ id }) => id));
-    const seeds = [...new Set(sources.filter(id => ids.has(id)))];
-    const edges = graph.edges.filter(({ src, dst, value }) => value > 0 && src !== dst && ids.has(src) && ids.has(dst))
-      .map(edge => ({ ...edge, id: key(edge.src, edge.dst) }))
-      .sort((a, b) => b.value - a.value || compareIds(a.id, b.id));
-    const byId = new Map(edges.map(edge => [edge.id, edge]));
-    const primary = graph.primary_path?.found ? graph.primary_path.nodes ?? [] : [];
-    const stem = [];
-    if (seeds.includes(primary[0])) {
-      for (const [i, source] of primary.slice(0, -1).entries()) {
-        const edge = byId.get(key(source, primary[i + 1]));
-        if (!edge) break;
-        stem.push(edge);
+  function spreadCascade(outgoing, levels, roots, activatingEdges) {
+    const queue = [...roots];
+    for (const src of queue) {
+      const hop = levels.get(src) + 1;
+      for (const { id, dst } of outgoing.get(src)) {
+        if (levels.has(dst) || (activatingEdges && !activatingEdges.has(id))) continue;
+        levels.set(dst, hop);
+        queue.push(dst);
       }
     }
-    // The visible main route introduces its own targets, even when a larger flow can reach them sooner.
-    const reserved = new Set(stem.map(edge => edge.dst));
-    const levels = new Map(seeds.map(id => [id, 0]));
-    const arrivals = new Map(), edgeLevels = new Map();
-    const steps = [{ edges: [], roots: seeds, disconnected: false }];
-    const waveSize = limit(Math.ceil(ids.size / 8), 1, 3);
-    let disconnected = false;
-
-    function append(wave, roots = []) {
-      if (!wave.length && !roots.length) return;
-      const step = steps.length;
-      steps.push({ edges: wave.map(edge => edge.id), roots, disconnected });
-      for (const id of roots) levels.set(id, step);
-      for (const { id, dst } of wave) {
-        edgeLevels.set(id, step);
-        if (levels.has(dst)) continue;
-        levels.set(dst, step);
-        arrivals.set(dst, id);
-      }
-    }
-
-    function branchWave(before = steps.length) {
-      const wave = [], targets = new Set();
-      for (const edge of edges) {
-        if (!(levels.get(edge.src) < before) || levels.has(edge.dst) || reserved.has(edge.dst) || targets.has(edge.dst)) continue;
-        wave.push(edge);
-        targets.add(edge.dst);
-        if (wave.length === waveSize) break;
-      }
-      return wave;
-    }
-
-    function completeVisibleConnections() {
-      for (let wave = branchWave(); wave.length; wave = branchWave()) append(wave);
-      const remaining = edges.filter(edge => !edgeLevels.has(edge.id) && levels.has(edge.src) && levels.has(edge.dst));
-      const batch = Math.min(3, waveSize + 1);
-      for (let i = 0; i < remaining.length; i += batch) append(remaining.slice(i, i + batch));
-    }
-
-    for (const [i, edge] of stem.entries()) {
-      const before = steps.length;
-      append([edge]);
-      if (i > 0) append(branchWave(before));
-    }
-    completeVisibleConnections();
-    const connectedCount = steps.length;
-    disconnected = true;
-    while (levels.size < ids.size) {
-      const pending = [...ids].filter(id => !levels.has(id)).sort(compareIds);
-      const incoming = new Set(edges.filter(edge => !levels.has(edge.src)).map(edge => edge.dst));
-      const roots = pending.filter(id => !incoming.has(id));
-      // A directed cycle may have no zero-indegree entry. Use a stable representative, then follow only real edges.
-      append([], roots.length ? roots.slice(0, waveSize) : pending.slice(0, 1));
-      completeVisibleConnections();
-    }
-    return { levels, arrivals, edgeLevels, steps, connectedCount };
   }
 
-  function buildCascade(layers, sourceIds) {
-    const plans = layers.map(({ graph, sources = sourceIds ?? [graph.primary_path?.start_species] }) => planCascade(graph, sources));
-    const firstDisconnected = Math.max(1, ...plans.map(plan => plan.connectedCount));
-    for (const { steps, levels, edgeLevels, connectedCount } of plans) {
-      const delay = firstDisconnected - connectedCount;
-      if (!delay || steps.length === connectedCount) continue;
-      const waiting = Array.from({ length: delay }, () => ({ edges: [], roots: [], disconnected: false }));
-      steps.splice(connectedCount, 0, ...waiting);
-      for (const scheduled of [levels, edgeLevels]) {
-        for (const [id, step] of scheduled) if (step >= connectedCount) scheduled.set(id, step + delay);
+  function cascadeDiscovery(graph, sources, endSpecies) {
+    const ids = new Set(graph.nodes.map(({ id }) => id));
+    const seeds = new Set(sources.filter(id => ids.has(id)));
+    const terminal = ids.has(endSpecies) ? endSpecies : undefined;
+    const outgoing = new Map([...ids].map(id => [id, []]));
+    const edges = graph.edges.filter(({ src, dst, value }) => value > 0 && src !== dst && ids.has(src) && ids.has(dst))
+      .map(({ src, dst, value }) => ({ src, dst, value, id: key(src, dst) }));
+    for (const edge of edges) if (edge.src !== terminal && edge.dst !== terminal) outgoing.get(edge.src).push(edge);
+
+    const seedLevels = [...seeds].map(id => [id, 0]);
+    const raw = new Map(seedLevels);
+    spreadCascade(outgoing, raw, seeds);
+    const candidates = edges.filter(({ src }) => src !== terminal && raw.has(src));
+    const peakIncoming = new Map();
+    for (const { dst, value } of candidates) peakIncoming.set(dst, Math.max(value, peakIncoming.get(dst) ?? 0));
+    const strength = edge => edge.value / peakIncoming.get(edge.dst);
+    const activatingEdges = new Set(candidates.filter(edge => strength(edge) >= cascadeActivationFraction).map(edge => edge.id));
+    const levels = new Map(seedLevels);
+    spreadCascade(outgoing, levels, seeds, activatingEdges);
+
+    const recoveredEdges = new Set();
+    if (levels.size < raw.size) {
+      const entries = candidates.filter(edge => edge.dst !== terminal)
+        .sort((a, b) => strength(b) - strength(a) || b.value - a.value || (a.id < b.id ? -1 : Number(a.id > b.id)));
+      // Reuse a real entrance into each blocked region without moving already scheduled nodes earlier.
+      while (levels.size < raw.size) {
+        const entry = entries.find(edge => levels.has(edge.src) && !levels.has(edge.dst));
+        activatingEdges.add(entry.id);
+        recoveredEdges.add(entry.id);
+        levels.set(entry.dst, levels.get(entry.src) + 1);
+        spreadCascade(outgoing, levels, [entry.dst], activatingEdges);
       }
     }
+    let lastPrecursor = -1;
+    for (const { src, dst, id } of candidates) {
+      if (dst === terminal && activatingEdges.has(id)) lastPrecursor = Math.max(lastPrecursor, levels.get(src));
+    }
+    const supplements = [...ids].filter(id => id !== terminal && !levels.has(id));
+    return { edges, seeds, terminal, levels, lastHop: Math.max(0, ...levels.values()), lastPrecursor, supplements,
+      activatingEdges, recoveredEdges };
+  }
+
+  function planCascade(discovery, supplementalStep) {
+    const { edges, seeds, terminal, levels, lastHop, lastPrecursor, supplements, activatingEdges, recoveredEdges } = discovery;
+    const supplementalRoots = new Set(supplements);
+    for (const id of supplements) levels.set(id, supplementalStep);
+    if (terminal !== undefined && !seeds.has(terminal)) {
+      // Delay the product until its latest reachable precursor is present. Its outflow cannot discover nodes.
+      if (lastPrecursor >= 0) levels.set(terminal, Math.max(lastHop, lastPrecursor + 1, supplements.length ? supplementalStep + 1 : 0));
+      else {
+        levels.set(terminal, supplementalStep);
+        supplementalRoots.add(terminal);
+      }
+    }
+    const count = Math.max(0, ...levels.values()) + 1;
+    const steps = Array.from({ length: count }, () => ({ edges: [], supplementEdges: [], roots: [], disconnected: false }));
+    steps[0].roots.push(...seeds);
+    for (const id of supplementalRoots) {
+      const wave = steps[levels.get(id)];
+      wave.roots.push(id);
+      wave.disconnected = true;
+    }
+    const arrivals = new Map(), edgeLevels = new Map();
+    for (const { src, dst, id } of edges) {
+      const from = levels.get(src), to = levels.get(dst);
+      const forward = activatingEdges.has(id) && (dst === terminal ? to > from : to === from + 1);
+      const step = Math.max(from, to);
+      edgeLevels.set(id, step);
+      if (forward) {
+        steps[step].edges.push(id);
+        if (!arrivals.has(dst)) arrivals.set(dst, id);
+      } else steps[step].supplementEdges.push(id);
+    }
+    return { levels, arrivals, edgeLevels, steps, recoveredEdges };
+  }
+
+  function buildCascade(layers, sourceIds, endSpecies) {
+    const discoveries = layers.map(({ graph, sources = sourceIds ?? [graph.primary_path?.start_species] }) =>
+      cascadeDiscovery(graph, sources, endSpecies === undefined ? graph.primary_path?.end_species : endSpecies));
+    const supplementalStep = Math.max(0, ...discoveries.map(plan => plan.lastHop)) + 1;
+    const plans = discoveries.map(discovery => planCascade(discovery, supplementalStep));
     const count = Math.max(1, ...plans.map(plan => plan.steps.length));
+    let firstDisconnected = count;
+    for (const { steps } of plans) {
+      const first = steps.findIndex(step => step.disconnected);
+      if (first >= 0) firstDisconnected = Math.min(firstDisconnected, first);
+    }
     return { count, levels: plans.map(plan => plan.levels), plans, firstDisconnected };
   }
 
@@ -461,6 +474,7 @@
     group.append(tip);
     group.dataset.cascadeMaskId = maskId;
     group.dataset.cascadeEdgeStep = schedule.step;
+    group.dataset.cascadeEdgeKind = schedule.kind;
     return { group, tube, arrow, accent, tip, maskPath, schedule, geometry: tube.querySelector("[data-edge-base]") };
   }
 
@@ -482,11 +496,14 @@
       : selection.start_species ? [selection.start_species] : undefined;
     const cascade = options.cascade ? buildCascade(layers.map((layer, index) => ({
       ...layer, graph: { ...layer.graph, nodes: [...placements[index].values()].map(({ node }) => node) },
-    })), sources) : null;
+    })), sources, selection.end_species) : null;
     const count = cascade?.count ?? 1;
     const tracks = [], ribbons = [];
-    const edgeSchedules = cascade?.plans.map(plan => new Map(plan.steps.flatMap(({ edges }, step) =>
-      edges.map((id, order) => [id, { step, start: .14 * order, end: .58 + .14 * order }]))));
+    const edgeSchedules = cascade?.plans.map(plan => new Map(plan.steps.flatMap(({ edges, supplementEdges }, step) => {
+      const forward = { kind: "forward", step, start: 0, end: .58 };
+      const supplement = { kind: "supplement", step, start: .60, end: .94 };
+      return [...edges.map(id => [id, forward]), ...supplementEdges.map(id => [id, supplement])];
+    })));
     const edgeSchedule = (index, id) => edgeSchedules?.[index].get(id);
     const nodeSchedule = (index, id) => edgeSchedule(index, cascade?.plans[index].arrivals.get(id))
       ?? { step: cascade?.levels[index].get(id) ?? 0 };
@@ -742,12 +759,14 @@
     }, "该图平面布局已最清晰"));
     let badge, disconnectedNote;
     if (cascade) {
+      footer.append(el("text", { x: 20, y: 65, fill: palette.muted, "font-size": 12, "data-cascade-description": "" },
+        "沿主要通量分层，展示物种消耗与生成路径。" + cascadeActivationDescription));
       badge = el("text", { x: 943, y: 573, fill: palette.text, "font-size": 13, "text-anchor": "end",
         "data-cascade-badge": "", "data-cascade-layers": count });
       footer.append(el("rect", { x: 691, y: 553, width: 264, height: 31, rx: 7, fill: palette.bg, stroke: palette.grid }), badge);
       if (cascade.firstDisconnected < count) {
         disconnectedNote = el("text", { x: 943, y: 543, fill: palette.text, stroke: palette.outline, "stroke-width": 3,
-          "paint-order": "stroke", "font-size": 12, "text-anchor": "end", "data-cascade-disconnected": "" }, "补充显示 · 与演示起点不连通");
+          "paint-order": "stroke", "font-size": 12, "text-anchor": "end", "data-cascade-disconnected": "" }, "补充显示 · 部分物种未由演示起点点亮");
         footer.append(disconnectedNote);
       }
     }
@@ -764,7 +783,8 @@
       action();
     }
   }
-  const api = { project, swayYaw, branchDepths, branchMembers, render, clearance, buildCascade, cascadeFrame, cascadeStepPhase, updatePhase };
+  const api = { project, swayYaw, branchDepths, branchMembers, render, clearance, buildCascade, cascadeFrame, cascadeStepPhase, updatePhase,
+    cascadeActivationFraction, cascadeActivationDescription };
   if (typeof module !== "undefined") module.exports = api;
   if (typeof window !== "undefined") window.RNStage3D = api;
 })();

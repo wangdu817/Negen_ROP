@@ -1,7 +1,7 @@
 from test_card_3a import node, run_assertions
 
 
-def test_stage_cascade_respects_the_backbone_and_accounts_for_every_visible_branch(node):
+def test_stage_cascade_uses_effective_inflows_and_groups_each_frontier(node):
     run_assertions(node, r"""
 const assert = require('node:assert/strict');
 const path = require('node:path');
@@ -12,40 +12,46 @@ const layer = (ids, sources, links, main = []) => ({ sources, graph: {
   primary_path: { found: main.length > 0, nodes: main,
     edge_keys: main.slice(1).map((id, index) => main[index] + '->' + id) },
 } });
-const chain = ['fuel', 'A', 'B', 'C', 'D', 'product'];
-const edges = chain.slice(1).map((id, index) => [chain[index], id, 10]);
-const branching = layer([...chain, 'left', 'right', 'return', 'free1', 'free2', 'isolated'], ['fuel'], [
-  ...edges, ['fuel', 'product', 2], ['B', 'left', 5], ['B', 'right', 4], ['left', 'return', 3],
-  ['return', 'B', 2], ['product', 'fuel', 1], ['free1', 'free2', 1], ['free2', 'free1', 1],
-  ['A', 'isolated', 0], ['fuel', 'filtered-out', 100],
-], chain);
-const shared = layer(['H2', 'O2', 'OH', 'H2O'], ['H2', 'O2'], [
-  ['H2', 'OH'], ['O2', 'OH'], ['OH', 'H2O'],
+const branching = layer(
+  ['inlet', 'left', 'right', 'near', 'deep', 'merge', 'free1', 'free2', 'isolated'], ['inlet'],
+  [['inlet', 'left', 100], ['inlet', 'right', 1], ['inlet', 'near', .1], ['left', 'near', 60],
+   ['left', 'deep', 45], ['right', 'deep', 2], ['right', 'left'], ['near', 'merge'], ['deep', 'merge'],
+   ['merge', 'inlet'], ['free1', 'free2'], ['free2', 'free1'], ['free2', 'inlet'], ['free2', 'near', 1000],
+   ['inlet', 'free1', 0], ['inlet', 'isolated', -1], ['inlet', 'outside', 30]],
+  ['inlet', 'left', 'near', 'merge']);
+const shared = layer(['first', 'second', 'join', 'last'], ['first', 'second'], [
+  ['first', 'join'], ['second', 'join'], ['join', 'last'], ['last', 'second'],
 ]);
-const reveal = stage.buildCascade([branching, shared]);
-assert.ok(reveal.count >= chain.length);
-const first = level => [...level].filter(([, step]) => step === 0).map(([id]) => id).sort();
-assert.deepEqual(first(reveal.levels[0]), ['fuel']);
-assert.deepEqual(first(reveal.levels[1]), ['H2', 'O2']);
-const backboneSteps = chain.map(id => reveal.levels[0].get(id));
-assert.ok(backboneSteps.every((step, index) => !index || backboneSteps[index - 1] < step), backboneSteps);
-assert.ok(reveal.levels[1].get('OH') < reveal.levels[1].get('H2O'));
-for (const [index, {graph}] of [branching, shared].entries()) {
-  const levels = reveal.levels[index];
-  const plan = reveal.plans[index];
-  const visible = new Set(graph.nodes.map(node => node.id));
-  const validEdges = graph.edges.filter(({src, dst, value}) => value > 0 && visible.has(src) && visible.has(dst));
-  assert.deepEqual([...levels.keys()].sort(), [...visible].sort());
-  assert.ok([...levels.values()].every(step => Number.isInteger(step) && step >= 0 && step < reveal.count));
-  assert.deepEqual(plan.steps.flatMap(step => step.edges).sort(), validEdges.map(({src, dst}) => src + '->' + dst).sort());
-  for (const {src, dst} of validEdges) {
-    assert.ok(plan.edgeLevels.get(src + '->' + dst) >= Math.max(levels.get(src), levels.get(dst)));
-  }
+const chain = ['a', 'b', 'c', 'd', 'e', 'f', 'g'];
+const long = layer(chain, ['a'], chain.slice(1).map((id, index) => [chain[index], id]));
+const reveal = stage.buildCascade([branching, shared, long]);
+const [branch, converging, linear] = reveal.plans;
+assert.deepEqual(Object.fromEntries(branch.levels), {
+  inlet: 0, left: 1, right: 1, near: 2, deep: 2, merge: 3, free1: 7, free2: 7, isolated: 7,
+});
+assert.deepEqual(Object.fromEntries(converging.levels), { first: 0, second: 0, join: 1, last: 2 });
+assert.deepEqual([...linear.levels.values()], [0, 1, 2, 3, 4, 5, 6]);
+assert.equal(reveal.firstDisconnected, 7);
+assert.equal(reveal.count, 8);
+const group = (plan, index, field = 'edges') => [...plan.steps[index][field]].sort();
+assert.deepEqual(group(branch, 1), ['inlet->left', 'inlet->right']);
+assert.deepEqual(group(branch, 2), ['left->deep', 'left->near']);
+assert.deepEqual(group(branch, 3), ['deep->merge', 'near->merge']);
+assert.deepEqual(group(branch, 1, 'supplementEdges'), ['right->left']);
+assert.deepEqual(group(branch, 2, 'supplementEdges'), ['inlet->near', 'right->deep']);
+assert.deepEqual(group(branch, 3, 'supplementEdges'), ['merge->inlet']);
+assert.deepEqual(group(branch, 7, 'roots'), ['free1', 'free2', 'isolated']);
+assert.deepEqual(group(branch, 7, 'supplementEdges'), ['free1->free2', 'free2->free1', 'free2->inlet', 'free2->near']);
+assert.deepEqual(group(converging, 0, 'roots'), ['first', 'second']);
+assert.deepEqual(group(converging, 1), ['first->join', 'second->join']);
+assert.deepEqual(group(converging, 2), ['join->last']);
+assert.deepEqual(group(converging, 2, 'supplementEdges'), ['last->second']);
+for (const plan of reveal.plans) {
+  const scheduled = plan.steps.flatMap(step => [...step.edges, ...step.supplementEdges]);
+  assert.equal(scheduled.length, new Set(scheduled).size);
+  assert.deepEqual([...scheduled].sort(), [...plan.edgeLevels.keys()].sort());
+  assert.ok(scheduled.every(id => id !== 'inlet->outside' && id !== 'inlet->isolated' && id !== 'inlet->free1'));
 }
-assert.equal(reveal.plans[0].edgeLevels.get('B->left'), reveal.plans[0].edgeLevels.get('B->right'));
-const detached = ['free1', 'free2', 'isolated'].map(id => reveal.levels[0].get(id));
-assert.ok(Math.min(...detached) > backboneSteps.at(-1));
-assert.ok(detached.every(step => reveal.plans[0].steps[step].disconnected));
 const phases = Array.from({length: reveal.count}, (_, index) => stage.cascadeStepPhase(index, reveal.count));
 assert.ok(phases.every((phase, index) => phase >= 0 && phase < 1 && (!index || phase > phases[index - 1])));
 assert.deepEqual(phases.map(phase => stage.cascadeFrame(phase, reveal.count).step),
@@ -55,6 +61,76 @@ const short = stage.buildCascade([layer(['A', 'B', 'C'], ['A'], [['A', 'B'], ['B
 assert.equal(short.count, 3);
 assert.deepEqual(['A', 'B', 'C'].map(id => short.levels[0].get(id)), [0, 1, 2]);
 assert.equal(stage.buildCascade([layer(['single'], ['single'], [])]).count, 1);
+
+const terminalLinks = [
+  ['in', 'left', 9], ['in', 'right', 1], ['left', 'late'], ['right', 'late'],
+  ['in', 'product', .01], ['left', 'product'], ['product', 'right'],
+];
+const terminalNodes = ['in', 'left', 'right', 'late', 'product'];
+const terminal = stage.buildCascade([layer(terminalNodes, ['in'], terminalLinks)], undefined, 'product');
+const close = terminal.plans[0];
+assert.equal(terminal.count, 3);
+assert.deepEqual(Object.fromEntries(close.levels), { in: 0, left: 1, right: 1, late: 2, product: 2 });
+assert.deepEqual(group(close, 2), ['left->late', 'left->product', 'right->late']);
+assert.deepEqual(group(close, 2, 'supplementEdges'), ['in->product', 'product->right']);
+
+const lateFeed = [...terminalLinks, ['late', 'product']];
+const reachingLast = stage.buildCascade([layer(terminalNodes, ['in'], lateFeed)], undefined, 'product');
+assert.equal(reachingLast.count, 4);
+assert.equal(reachingLast.plans[0].levels.get('product'), 3);
+assert.deepEqual(group(reachingLast.plans[0], 3), ['late->product', 'left->product']);
+
+const throughProduct = stage.buildCascade([
+  layer([...terminalNodes, 'beyond', 'detached'], ['in'],
+    [...lateFeed, ['product', 'beyond'], ['detached', 'product', 1000]]),
+], undefined, 'product');
+const last = throughProduct.plans[0];
+assert.equal(throughProduct.firstDisconnected, 3);
+assert.equal(last.levels.get('beyond'), 3);
+assert.equal(last.levels.get('product'), 4);
+assert.deepEqual(group(last, 4), ['late->product', 'left->product']);
+assert.deepEqual(group(last, 4, 'supplementEdges'), ['detached->product', 'in->product', 'product->beyond', 'product->right']);
+
+const unreachable = stage.buildCascade([
+  layer(['in', 'branch', 'remote', 'product'], ['in'], [['in', 'branch'], ['remote', 'product']]),
+], undefined, 'product');
+assert.equal(unreachable.count, 3);
+assert.deepEqual(group(unreachable.plans[0], 2, 'roots'), ['product', 'remote']);
+assert.deepEqual(group(unreachable.plans[0], 2), []);
+assert.deepEqual(group(unreachable.plans[0], 2, 'supplementEdges'), ['remote->product']);
+assert.equal(stage.buildCascade([layer(['in', 'product'], ['in'], [['in', 'product']])], undefined, 'product').count, 2);
+
+const gateIds = ['seed', 'anchor', 'under', 'equal', 'over'];
+const gateEdges = [
+  ['seed', 'anchor', 9], ['seed', 'under', .99], ['seed', 'equal', 1], ['seed', 'over', 1.01],
+  ['anchor', 'under', 4], ['anchor', 'equal', 4], ['anchor', 'over', 4],
+];
+const gate = stage.buildCascade([layer(gateIds, ['seed'], gateEdges)]).plans[0];
+assert.deepEqual(Object.fromEntries(gate.levels), { seed: 0, anchor: 1, equal: 1, over: 1, under: 2 });
+assert.deepEqual(group(gate, 1), ['seed->anchor', 'seed->equal', 'seed->over']);
+assert.deepEqual(group(gate, 2), ['anchor->under']);
+assert.deepEqual(group(gate, 2, 'supplementEdges'), ['seed->under']);
+const renamed = id => ['V8', 'Q0', 'Y2', 'M1', 'J4'][gateIds.indexOf(id)];
+const renamedGate = stage.buildCascade([layer([...gateIds].reverse().map(renamed), [renamed('seed')],
+  [...gateEdges].reverse().map(([src, dst, value]) => [renamed(src), renamed(dst), value]))]).plans[0];
+assert.deepEqual(Object.fromEntries(renamedGate.levels),
+  Object.fromEntries([...gate.levels].map(([id, step]) => [renamed(id), step])));
+for (const step of [1, 2]) {
+  assert.deepEqual(group(renamedGate, step), group(gate, step).map(id => id.split('->').map(renamed).join('->')).sort());
+}
+
+const ring = stage.buildCascade([layer(['root', 'clear', 'clear2', 'one', 'two', 'three'], ['root'], [
+  ['root', 'clear', 4], ['clear', 'clear2', 5], ['root', 'one', .1],
+  ['one', 'two', 4], ['two', 'three', 4], ['three', 'one', 4],
+])]);
+const ringPlan = ring.plans[0];
+assert.equal(ring.firstDisconnected, ring.count);
+assert.deepEqual(Object.fromEntries(ringPlan.levels), { root: 0, clear: 1, clear2: 2, one: 1, two: 2, three: 3 });
+assert.ok(ringPlan.levels.get('one') < ringPlan.levels.get('two'));
+assert.ok(ringPlan.levels.get('two') < ringPlan.levels.get('three'));
+assert.ok(group(ringPlan, ringPlan.levels.get('one')).includes('root->one'));
+assert.deepEqual([...ringPlan.recoveredEdges], ['root->one']);
+assert.ok(group(ringPlan, ringPlan.levels.get('three'), 'supplementEdges').includes('three->one'));
 """)
 
 
@@ -77,12 +153,15 @@ assert.deepEqual([...assignment.depths.values()], [0,0,0]);
 import os
 import re
 import subprocess
+from collections import deque
 from dataclasses import replace
 from importlib.resources import files
 
 import numpy as np
+import pytest
 from PIL import Image
 from rn_pre.exporters import export_html, export_scene
+from rn_pre.schemas import Axis, Case, Dataset, Mechanism, RateData, Reaction, RepresentativeRule, Scene, Selection, Source, Species
 from rn_pre.solvers import default_gri30_temperature_sweep, solve_psr
 from rn_pre.web.workbench import default_scene
 
@@ -178,15 +257,11 @@ def test_gri30_ribbon_grows_along_the_projected_curve_before_enabling_evidence(t
           const graph = window.RN_PRE_OFFLINE.frames[scene.case_id][scene.frame_index].element_flux;
           return {
             layers: Number(svg.querySelector('[data-cascade-badge]').dataset.cascadeLayers),
-            main: graph.primary_path.nodes,
-            steps: graph.primary_path.nodes.map(id => Number(
-              svg.querySelector('[data-node-id="' + id + '"]').dataset.cascadeNodeStep)),
             nodes: graph.nodes.map(node => node.id).sort(),
             edges: graph.edges.map(edge => edge.src + '->' + edge.dst).sort(),
           };
         }""")
-        assert reveal["layers"] >= len(reveal["main"]) > 4
-        assert reveal["steps"] == sorted(set(reveal["steps"])) and reveal["steps"][0] == 0
+        assert reveal["layers"] >= 3
 
         samples = svg.evaluate("""async (svg, count) => {
           const controller = window.RN_PRE_WORKBENCH;
@@ -280,6 +355,215 @@ def test_gri30_ribbon_grows_along_the_projected_curve_before_enabling_evidence(t
         browser.close()
 
 
+def _branching_stage():
+    flows = [
+        ("inlet", "amber", 32), ("inlet", "azure", 4), ("inlet", "output", .1),
+        ("amber", "inner", 12), ("amber", "outer", 1), ("azure", "inner", 3),
+        ("inner", "output", 9), ("outer", "output", 2), ("inner", "azure", .5),
+        ("remote", "isolated", .2), ("output", "remote", .3), ("isolated", "output", .1),
+    ]
+    ids = sorted({item for src, dst, _ in flows for item in (src, dst)})
+    mechanism = Mechanism("Branching fixture", "branching",
+                          [Species(id, id, {"C": 1}) for id in ids],
+                          [Reaction(f"r{index}", index, f"{src} => {dst}", {src: 1}, {dst: 1}, False)
+                           for index, (src, dst, _) in enumerate(flows, 1)])
+    case = Case("branch", "Branching fixture", Axis("time", "s", [0]),
+                rates=RateData(net=[[rate for _, _, rate in flows]]), metadata={"converged": True})
+    data = Dataset(Source("test", "Branching fixture"), mechanism, [case])
+    scene = Scene(data.fingerprint, case.id, frame_index=0, selected_element="C", analysis_mode="representative",
+                  representative_rule=RepresentativeRule("steady"), view_mode="stage3d", playback_mode="cascade",
+                  selection=Selection(start_species="inlet", end_species="output", focus_species="inner"))
+    return data, scene
+
+
+def _shortest_depths(edges, ordered_sources, terminal):
+    queue = deque(ordered_sources)
+    distances = dict.fromkeys(queue, 0)
+    while queue:
+        current = queue.popleft()
+        if current == terminal:
+            continue
+        for src, dst in edges:
+            if src == current and dst != terminal and dst not in distances:
+                distances[dst] = distances[src] + 1
+                queue.append(dst)
+    return distances
+
+
+def _expected_reveal(graph, sources, terminal):
+    nodes = {node["id"] for node in graph["nodes"]}
+    flows = {(edge["src"], edge["dst"]): edge["value"] for edge in graph["edges"]
+             if edge["value"] > 0 and edge["src"] in nodes and edge["dst"] in nodes and edge["src"] != edge["dst"]}
+    sources = sorted(nodes.intersection(sources))
+    reachable = _shortest_depths(flows, sources, terminal)
+    strongest = {}
+    for (src, dst), value in flows.items():
+        if src in reachable and src != terminal:
+            strongest[dst] = max(value, strongest.get(dst, 0))
+    accepted = {(src, dst) for (src, dst), value in flows.items()
+                if src != terminal and src in reachable and value >= .25 * strongest[dst]}
+    distances = _shortest_depths(accepted, sources, terminal)
+    # The browser fixtures need no weak ingress to restore reachability. Strong cycles have a separate unit fixture.
+    assert distances.keys() == reachable.keys()
+
+    ordinary_depth = max(distances.values(), default=0)
+    scheduled = distances.copy()
+    detached = nodes.difference(distances, {terminal})
+    scheduled.update(dict.fromkeys(detached, ordinary_depth + 1))
+    terminal_depth = None
+    if terminal in nodes and terminal not in distances:
+        arrivals = [distances[src] + 1 for src, dst in accepted if dst == terminal and src in distances]
+        if arrivals:
+            terminal_depth = max(ordinary_depth + (2 if detached else 0), *arrivals)
+        scheduled[terminal] = terminal_depth if terminal_depth is not None else ordinary_depth + 1
+
+    expected = {}
+    for src, dst in flows:
+        if (src, dst) in accepted and dst in distances and distances[src] + 1 == distances[dst]:
+            expected[f"{src}->{dst}"] = ("forward", distances[dst])
+        elif dst == terminal and terminal_depth is not None and (src, dst) in accepted and distances[src] < terminal_depth:
+            expected[f"{src}->{dst}"] = ("forward", terminal_depth)
+        else:
+            expected[f"{src}->{dst}"] = ("supplement", max(scheduled[src], scheduled[dst]))
+    return scheduled, expected
+
+
+def _capture_cascade_timing(page, fractions):
+    return page.locator("#reaction-graph").evaluate("""async (svg, fractions) => {
+      const controller = window.RN_PRE_WORKBENCH;
+      const badge = svg.querySelector('[data-cascade-badge]');
+      const count = Number(badge.dataset.cascadeLayers);
+      const nodes = [...svg.querySelectorAll('[data-cascade-node-step]')];
+      const edges = [...svg.querySelectorAll('[data-cascade-edge-step]')];
+      const labels = new Map([...svg.querySelectorAll('[data-stage-node-label]')]
+        .map(label => [label.dataset.stageNodeLabel, label]));
+      const visible = element => getComputedStyle(element).display !== 'none';
+      const steps = [];
+      for (let layer = 0; layer < count; layer++) {
+        const snapshots = [];
+        for (const fraction of fractions) {
+          await controller.setPhase(.75 * (layer + fraction) / count);
+          snapshots.push({
+            nodes: Object.fromEntries(nodes.map(node => [
+              node.dataset.nodeId, [visible(node), node.tabIndex, visible(labels.get(node.dataset.nodeId))],
+            ])),
+            edges: Object.fromEntries(edges.map(edge => {
+              const progress = Number(edge.dataset.cascadeEdgeProgress);
+              let ratio = progress;
+              if (progress > 0 && progress < 1) {
+                const curve = edge.querySelector('[data-edge-base]');
+                const mask = svg.getElementById(edge.dataset.cascadeMaskId);
+                ratio = parseFloat(getComputedStyle(mask.querySelector('path')).strokeDasharray) / curve.getTotalLength();
+              }
+              return [edge.dataset.edgeKey, [progress, ratio, edge.tabIndex,
+                visible(edge.querySelector('[data-flow-arrow]'))]];
+            })),
+          });
+        }
+        steps.push(snapshots);
+      }
+      return {
+        nodes: Object.fromEntries(nodes.map(node => [node.dataset.nodeId, Number(node.dataset.cascadeNodeStep)])),
+        edges: Object.fromEntries(edges.map(edge => [edge.dataset.edgeKey,
+          [edge.dataset.cascadeEdgeKind, Number(edge.dataset.cascadeEdgeStep)]])),
+        steps,
+      };
+    }""", fractions)
+
+
+@pytest.fixture(scope="module")
+def gri30_temperature_cases():
+    return default_gri30_temperature_sweep()
+
+
+@pytest.mark.parametrize("fixture", ["gri30", "T1300", "T1500", "T1700", "branching"])
+def test_every_directed_frontier_departs_and_arrives_together(tmp_path, fixture, gri30_temperature_cases):
+    from playwright.sync_api import sync_playwright
+
+    if fixture == "gri30":
+        data = solve_psr()
+        scene = replace(default_scene(data), view_mode="stage3d", playback_mode="cascade")
+    elif fixture == "branching":
+        data, scene = _branching_stage()
+    else:
+        data = gri30_temperature_cases
+        scene = replace(default_scene(data), case_id=f"psr-steady-{fixture}", frame_index=0,
+                        analysis_mode="representative", representative_rule=RepresentativeRule("steady"),
+                        sweep_case_ids=(), view_mode="stage3d", playback_mode="cascade")
+    html = tmp_path / f"{fixture}-synchronized-fronts.html"
+    export_html(data, scene, html)
+    with sync_playwright() as automation:
+        browser = automation.chromium.launch(channel="chrome")
+        page = browser.new_page(offline=True, reduced_motion="no-preference", viewport={"width": 1500, "height": 950})
+        errors = []
+        requests = []
+        page.on("pageerror", lambda error: errors.append(str(error)))
+        page.on("request", lambda request: requests.append(request.url))
+        page.goto(html.as_uri())
+        page.evaluate("window.RN_PRE_WORKBENCH.whenReady()")
+        raw_graph = page.evaluate("""() => {
+          const scene = window.RN_PRE_WORKBENCH.getScene();
+          return window.RN_PRE_OFFLINE.frames[scene.case_id][scene.frame_index].element_flux;
+        }""")
+        sources = scene.selection.source_species or (scene.selection.start_species,)
+        nodes, edges = _expected_reveal(raw_graph, sources, scene.selection.end_species)
+        actual = _capture_cascade_timing(page, [.01, .12, .26, .40, .55, .59, .67, .74, .84, .96])
+        assert actual["nodes"] == nodes
+        assert {key: tuple(value) for key, value in actual["edges"].items()} == edges
+        assert len(actual["steps"]) == max(nodes.values()) + 1
+        if fixture != "branching":
+            assert edges["CH3->CH2O"] == edges["CH3->CH2(S)"] == ("forward", 2)
+            assert nodes["CH2O"] == nodes["CH2(S)"] < nodes["HCO"] < nodes["CO"]
+            assert edges["HCO->CO"] == ("forward", nodes["CO"])
+            assert edges["CH3->CO"] == ("supplement", nodes["CO"])
+            assert nodes["CO2"] == max(nodes.values())
+        else:
+            assert edges["inlet->output"] == ("supplement", max(nodes.values()))
+            assert edges["isolated->output"] == ("supplement", max(nodes.values()))
+            assert nodes["inlet"] < nodes["amber"] == nodes["azure"] < nodes["inner"] == nodes["outer"] < nodes["output"]
+            assert nodes["remote"] == nodes["isolated"] < nodes["output"]
+
+        for layer, snapshots in enumerate(actual["steps"]):
+            front = [key for key, group in edges.items() if group == ("forward", layer)]
+            supplements = [key for key, group in edges.items() if group == ("supplement", layer)]
+            new_nodes = [id for id, step in nodes.items() if step == layer]
+            if front:
+                progress = [snapshot["edges"][front[0]][0] for snapshot in snapshots]
+                assert progress == sorted(progress) and progress[-1] == 1
+                assert sum(0 < value < 1 for value in progress) >= 3
+            for snapshot in snapshots:
+                fronts = [snapshot["edges"][key][0] for key in front]
+                extras = [snapshot["edges"][key][0] for key in supplements]
+                assert len(set(fronts)) <= 1
+                assert len(set(extras)) <= 1
+                assert len({snapshot["nodes"][id][0] for id in new_nodes}) <= 1
+                if fronts:
+                    assert all(snapshot["nodes"][id][0] == (fronts[0] == 1) for id in new_nodes)
+                if any(value < 1 for value in fronts):
+                    assert all(value == 0 for value in extras)
+                for id, (shown, tab_index, label) in snapshot["nodes"].items():
+                    assert (tab_index == 0) == shown == label
+                    if nodes[id] != layer:
+                        assert shown == (nodes[id] < layer)
+                for key, (progress, exposed, tab_index, arrow) in snapshot["edges"].items():
+                    assert progress == pytest.approx(exposed, abs=.01)
+                    assert (tab_index == 0) == (progress == 1) == arrow
+                    if edges[key][1] != layer:
+                        assert progress == int(edges[key][1] < layer)
+            completed = snapshots[-1]
+            assert all(shown == (nodes[id] <= layer) for id, (shown, *_) in completed["nodes"].items())
+            assert all(progress == int(edges[key][1] <= layer) for key, (progress, *_) in completed["edges"].items())
+
+        page.emulate_media(reduced_motion="reduce")
+        reduced = _capture_cascade_timing(page, [.12])
+        for normal, snapped in zip(actual["steps"], reduced["steps"], strict=True):
+            assert normal[-1] == snapped[0]
+        final = page.evaluate("window.RN_PRE_WORKBENCH.getScene()")
+        assert final["case_id"] == scene.case_id and final["frame_index"] == scene.frame_index
+        assert requests == [html.as_uri()] and not errors
+        browser.close()
+
+
 def test_stage_cascade_gif_preserves_seed_middle_and_full_view(tmp_path):
     data = solve_psr()
     scene = replace(default_scene(data), view_mode="stage3d", playback_mode="cascade")
@@ -311,7 +595,7 @@ def test_stage_cascade_gif_default_duration_matches_the_rendered_stage(tmp_path)
         page.evaluate("window.RN_PRE_WORKBENCH.whenReady()")
         steps = int(page.locator("[data-cascade-badge]").get_attribute("data-cascade-layers"))
         milliseconds = page.evaluate("window.RN_PRE_WORKBENCH.getStageCascadeDurationMs()")
-        assert abs(milliseconds * .75 / 1000 - steps) < 1e-8
+        assert abs(milliseconds * .75 / 1500 - steps) < 1e-8
         page.locator("#playback-mode").select_option("flow")
         assert page.evaluate("window.RN_PRE_WORKBENCH.getStageCascadeDurationMs()") is None
         browser.close()

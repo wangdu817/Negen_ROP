@@ -18,7 +18,7 @@
   const fileName = "reaction-map-scene.json";
   const CYCLE_DURATION_MS = 2000;
   const CASCADE_DURATION_MS = 6000;
-  const STAGE_CASCADE_LAYER_MS = 1000;
+  const STAGE_CASCADE_LAYER_MS = 1500;
   const motionPreference = window.matchMedia("(prefers-reduced-motion: reduce)");
   let dataset, cases, species, reactions, scene, activeStoryId;
   let sourceChoice = "current";
@@ -1423,6 +1423,8 @@
     byId("playback-mode-field").hidden = !cascadeAvailable();
     const playbackMode = byId("playback-mode");
     playbackMode.value = cascadeEnabled() ? "cascade" : "flow";
+    const stage = scene.view_mode === "stage3d" ? window.RNStage3D : null;
+    playbackMode.title = stage?.cascadeActivationDescription ?? "";
     playbackMode.querySelector('[value="cascade"]').textContent = scene.view_mode === "stage3d" ? "沿通量逐层演示" : "沿主路逐层演示";
     byId("cascade-controls").hidden = !cascadeEnabled();
   }
