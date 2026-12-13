@@ -36,9 +36,11 @@
   const ropCache = new WeakMap();
   let flowPhase = 0;
   let cascadeOrigin;
+  let cascadeTargetPhase;
   let visualTick;
   let explicitPhase = false;
   let visualPaused = false;
+  let visualMotionOverride = false;
   let nextRender = 0;
   let pending = Promise.resolve();
   let ready;
@@ -404,6 +406,7 @@
     }
     const rendered = render(svg, layers, {
       ...options, stage, expansion, layout: stageLayout, assignment: stageAssignment, reducedMotion: motionPreference.matches,
+      animateCascade: visualMotionOverride,
       scaleGraphs: stage.depth_mode === "branch" ? options.graphs : undefined,
       onSpeciesSelect: (id, index) => {
         options.onSpeciesSelect?.(id, index);
@@ -1350,8 +1353,10 @@
     scene.playback_mode = mode;
     flowPhase = 0;
     cascadeOrigin = undefined;
+    cascadeTargetPhase = undefined;
     explicitPhase = false;
     visualPaused = mode === "cascade";
+    visualMotionOverride = false;
     paint();
   }
 
@@ -1367,17 +1372,28 @@
   }
 
   function stepCascade(delta) {
+    if (!cascadeEnabled()) return;
     const layers = cascadeLayers();
     const stage = stageCascadeRenderer();
-    const layer = stage ? stage.cascadeFrame(flowPhase, layers).step
+    const frame = stage ? stage.cascadeFrame(flowPhase, layers) : null;
+    const layer = stage ? frame.step
       : Math.min(layers - 1, Math.floor(flowPhase / (.75 / layers)));
-    return setStepLayer(layer + delta);
+    if (!stage || delta < 0 || motionPreference.matches) return setStepLayer(layer + delta);
+    const currentEnd = stage.cascadeStepPhase(layer, layers);
+    const targetLayer = layer > 0 && flowPhase < currentEnd ? layer : layer + 1;
+    if (targetLayer >= layers) return setStepLayer(layer);
+    cascadeTargetPhase = stage.cascadeStepPhase(targetLayer, layers);
+    cascadeOrigin = undefined;
+    visualPaused = explicitPhase = false;
+    syncVisualClock();
   }
 
   function replayCascade() {
     if (!cascadeEnabled()) return;
     visualPaused = explicitPhase = false;
+    visualMotionOverride = true;
     cascadeOrigin = undefined;
+    cascadeTargetPhase = undefined;
     writeFlowPhase(0);
     syncVisualClock();
   }
@@ -1391,8 +1407,9 @@
     flowPhase = ((value % 1) + 1) % 1;
     const graph = byId("reaction-graph");
     updateFlowPhase(graph, cascadeEnabled() ? (flowPhase * 3) % 1 : flowPhase);
-    if (graph.hasAttribute("data-stage3d")) window.RNStage3D.updatePhase(graph, flowPhase, motionPreference.matches);
-    else if (cascadeEnabled()) updateCascadePhase(graph, flowPhase, cascadeLayers());
+    if (graph.hasAttribute("data-stage3d")) {
+      window.RNStage3D.updatePhase(graph, flowPhase, motionPreference.matches, visualMotionOverride);
+    } else if (cascadeEnabled()) updateCascadePhase(graph, flowPhase, cascadeLayers());
   }
 
   function animateFlow(now) {
@@ -1401,7 +1418,12 @@
       if (cascadeEnabled()) {
         const duration = getStageCascadeDurationMs() ?? CASCADE_DURATION_MS;
         if (cascadeOrigin?.duration !== duration) cascadeOrigin = { time: now - flowPhase * duration, duration };
-        writeFlowPhase(((now - cascadeOrigin.time) % duration) / duration);
+        const position = (now - cascadeOrigin.time) / duration;
+        if (cascadeTargetPhase !== undefined && position >= cascadeTargetPhase) {
+          setPhase(cascadeTargetPhase);
+          return;
+        }
+        writeFlowPhase(position);
       } else writeFlowPhase((now % CYCLE_DURATION_MS) / CYCLE_DURATION_MS);
       visualTick = requestAnimationFrame(animateFlow);
     }
@@ -1431,6 +1453,7 @@
 
   async function setPhase(value) {
     if (!Number.isFinite(value)) throw new TypeError("视觉相位必须为有限数值。");
+    cascadeTargetPhase = undefined;
     explicitPhase = true;
     writeFlowPhase(value);
     syncVisualClock();
@@ -1454,6 +1477,7 @@
     if (cascadeEnabled()) {
       visualPaused = canAnimateFlow();
       explicitPhase = false;
+      visualMotionOverride = true;
       cascadeOrigin = undefined;
       syncVisualClock();
       return;
@@ -1576,7 +1600,11 @@
     }
     flowPhase = 0;
     cascadeOrigin = undefined;
-    visualPaused = scene.playback_mode === "cascade";
+    cascadeTargetPhase = undefined;
+    explicitPhase = false;
+    visualPaused = scene.playback_mode === "cascade"
+      && !(offline && scene.view_mode === "stage3d" && !motionPreference.matches);
+    visualMotionOverride = false;
     currentReaction = selectedElementEdge = selectedElementSpecies = evidenceLayer = undefined;
     ropEvidence = false;
     layout = undefined;
@@ -2118,8 +2146,11 @@
     setEvidenceOpen(false);
     flowPhase = 0;
     cascadeOrigin = undefined;
+    cascadeTargetPhase = undefined;
     explicitPhase = false;
-    visualPaused = scene.playback_mode === "cascade";
+    visualPaused = scene.playback_mode === "cascade"
+      && !(offline && scene.view_mode === "stage3d" && !motionPreference.matches);
+    visualMotionOverride = false;
     byId("mechanism").replaceChildren("机理", element("strong", dataset.mechanism.name));
     byId("dataset-source").querySelector('[value="current"]').textContent = dataset.source.name;
     byId("source").textContent = dataset.source.name;

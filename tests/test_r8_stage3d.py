@@ -235,6 +235,119 @@ def test_stage_cascade_steps_without_changing_the_case(tmp_path):
         browser.close()
 
 
+@pytest.mark.parametrize("reduced_motion", ["no-preference", "reduce"])
+def test_offline_stage_controls_show_continuous_ribbon_growth(tmp_path, reduced_motion):
+    from playwright.sync_api import sync_playwright
+
+    data = solve_psr()
+    scene = replace(default_scene(data), view_mode="stage3d", playback_mode="cascade")
+    html = tmp_path / "stage-playback.html"
+    export_html(data, scene, html)
+    with sync_playwright() as automation:
+        browser = automation.chromium.launch(channel="chrome")
+        page = browser.new_page(offline=True, reduced_motion=reduced_motion, viewport={"width": 1500, "height": 950})
+        errors = []
+        requests = []
+        page.on("pageerror", lambda error: errors.append(str(error)))
+        page.on("request", lambda request: requests.append(request.url))
+        page.goto(html.as_uri())
+        page.evaluate("window.RN_PRE_WORKBENCH.whenReady()")
+        play = page.locator("#play")
+        first = page.locator("#cascade-first")
+        next_step = page.locator("#cascade-next")
+        replay = page.locator("#cascade-replay")
+        svg = page.locator("#reaction-graph")
+        edge = svg.locator('[data-edge-key="CH4->CH3"]')
+        target = svg.locator('[data-node-id="CH3"]')
+
+        def progress():
+            return float(edge.get_attribute("data-cascade-edge-progress"))
+
+        def wait_for_partial(minimum=0, *, pause=False, edge_key="CH4->CH3"):
+            return page.wait_for_function("""({minimum, pause, edgeKey}) => {
+              const edge = [...document.querySelectorAll('[data-edge-key]')].find(row => row.dataset.edgeKey === edgeKey);
+              const progress = Number(edge.dataset.cascadeEdgeProgress);
+              if (!(progress > minimum && progress < .9)) return false;
+              if (pause) document.getElementById('play').click();
+              const path = edge.querySelector('[data-edge-base]');
+              const tube = edge.querySelector('[data-stage-cascade-tube]');
+              const mask = edge.closest('svg').getElementById(edge.dataset.cascadeMaskId).querySelector('path');
+              return {
+                progress,
+                arc: parseFloat(getComputedStyle(mask).strokeDasharray) / path.getTotalLength(),
+                masked: tube.getAttribute('mask') === 'url(#' + edge.dataset.cascadeMaskId + ')',
+              };
+            }""", arg={"minimum": minimum, "pause": pause, "edgeKey": edge_key}, timeout=6500).json_value()
+
+        def assert_partial(sample):
+            assert sample["masked"]
+            assert sample["arc"] == pytest.approx(sample["progress"], abs=.01)
+
+        if reduced_motion == "reduce":
+            assert play.get_attribute("aria-pressed") == "false"
+            assert progress() == 0 and not target.is_visible()
+            next_step.click()
+            assert progress() == 1 and target.is_visible()
+            assert play.get_attribute("aria-pressed") == "false"
+            first.click()
+            play.click()
+        else:
+            page.wait_for_function("document.getElementById('play').getAttribute('aria-pressed') === 'true'",
+                                   timeout=2500)
+
+        beginning = wait_for_partial(.04)
+        middle = wait_for_partial(beginning["progress"] + .05, pause=True)
+        assert_partial(beginning)
+        assert_partial(middle)
+        assert play.get_attribute("aria-pressed") == "false"
+        assert progress() == middle["progress"] and not target.is_visible()
+        page.wait_for_timeout(200)
+        assert progress() == middle["progress"]
+        resumed = play.evaluate("""async button => {
+          const edge = document.querySelector('[data-edge-key="CH4->CH3"]');
+          button.click();
+          const initial = Number(edge.dataset.cascadeEdgeProgress);
+          await new Promise(resolve => requestAnimationFrame(resolve));
+          return [initial, Number(edge.dataset.cascadeEdgeProgress)];
+        }""")
+        assert resumed[0] == middle["progress"] <= resumed[1]
+        assert_partial(wait_for_partial(middle["progress"] + .03))
+        if reduced_motion == "reduce":
+            assert svg.locator("[data-flame-background]").get_attribute("data-flame-still") == "true"
+        page.wait_for_function("""() => document.querySelector('[data-edge-key="CH4->CH3"]')
+          .dataset.cascadeEdgeProgress === '1'""", timeout=5000)
+        assert target.is_visible()
+        assert_partial(wait_for_partial(.04, edge_key="CH3->CH2O"))
+
+        page.locator("#cascade-all").click()
+        replay.click()
+        page.wait_for_function("""() => document.querySelector('[data-edge-key="CH4->CH3"]')
+          .dataset.cascadeEdgeProgress === '0'""", timeout=5000)
+        assert_partial(wait_for_partial(.04, pause=True))
+
+        if reduced_motion == "no-preference":
+            next_step.click()
+            page.wait_for_function("""() => document.querySelector('[data-edge-key="CH4->CH3"]')
+              .dataset.cascadeEdgeProgress === '1'""",
+                                   timeout=5000)
+            page.wait_for_function("""() => document.getElementById('play').getAttribute('aria-pressed') === 'false'
+              && document.querySelector('[data-cascade-badge]').dataset.cascadeCurrentStep === '1'""",
+                                   timeout=5000)
+            assert target.is_visible()
+            assert svg.locator("[data-cascade-badge]").get_attribute("data-cascade-current-step") == "1"
+            next_step.click()
+            assert_partial(wait_for_partial(.06, edge_key="CH3->CH2O"))
+            page.wait_for_function("""() => document.getElementById('play').getAttribute('aria-pressed') === 'false'
+              && document.querySelector('[data-edge-key="CH3->CH2O"]').dataset.cascadeEdgeProgress === '1'""",
+                                   timeout=5000)
+            assert svg.locator("[data-cascade-badge]").get_attribute("data-cascade-current-step") == "2"
+            assert svg.locator('[data-node-id="CH2O"]').is_visible()
+            assert svg.locator('[data-node-id="CH2(S)"]').is_visible()
+            assert svg.locator('[data-edge-key="CH2O->HCO"]').get_attribute("data-cascade-edge-progress") == "0"
+        assert requests == [html.as_uri()] and not errors
+        browser.close()
+
+
 def test_gri30_ribbon_grows_along_the_projected_curve_before_enabling_evidence(tmp_path):
     from playwright.sync_api import sync_playwright
 

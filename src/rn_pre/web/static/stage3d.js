@@ -433,12 +433,13 @@
     }
   }
 
-  function updatePhase(svg, phase, reducedMotion) {
+  function updatePhase(svg, phase, reducedMotion, animateCascade = false) {
     const state = stageFrames.get(svg);
     if (!state) return;
     const { badge, count, backdrop, tracks, ribbons, disconnectedNote, firstDisconnected } = state;
-    const frame = badge ? cascadeFrame(phase, count, reducedMotion) : { phase, progress: 1, reducedMotion };
-    window.ReactionMap.stagePresentation.updateBackground?.(backdrop, frame);
+    const frame = badge ? cascadeFrame(phase, count, reducedMotion && !animateCascade) : { phase, progress: 1, reducedMotion };
+    const backgroundFrame = badge ? cascadeFrame(phase, count, reducedMotion) : frame;
+    window.ReactionMap.stagePresentation.updateBackground?.(backdrop, backgroundFrame);
     if (!badge) return;
     if (state.step !== frame.step) {
       badge.textContent = `第 ${frame.step + 1}/${count} 层 · 叙事顺序，非物理时间`;
@@ -481,7 +482,7 @@
   function render(svg, layers, options) {
     const started = performance.now();
     const r = window.ReactionMap, el = r.svgElement;
-    const { scene, stage, phase = 0, expansion, reducedMotion = false } = options;
+    const { scene, stage, phase = 0, expansion, reducedMotion = false, animateCascade = false } = options;
     const visible = graph => scene.show_estimated_edges === false
       ? { ...graph, edges: graph.edges.filter(edge => edge.basis === "unique") } : graph;
     layers = layers.map(layer => ({ ...layer, graph: visible(layer.graph) }));
@@ -772,7 +773,7 @@
     }
     svg.append(footer);
     stageFrames.set(svg, { badge, count, backdrop, tracks, ribbons, disconnectedNote, firstDisconnected: cascade?.firstDisconnected });
-    updatePhase(svg, phase, reducedMotion);
+    updatePhase(svg, phase, reducedMotion, animateCascade);
     svg.dataset.stageRenderMs = String(performance.now() - started);
     return { layout, scale, graph, assignment };
   }
